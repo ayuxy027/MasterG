@@ -1,7 +1,7 @@
 import { decisionEngineService } from "./decisionEngine.service";
 import { vectorDBService } from "./vectordb.service";
+import { ollamaChatService } from "./ollamaChat.service";
 import { ChatMessage } from "../types";
-import { v4 as uuidv4 } from "uuid";
 
 export interface RAGResponse {
   answer: string;
@@ -20,21 +20,23 @@ export class AsyncRAGOrchestratorService {
   async processQuery(
     query: string,
     chatHistory: ChatMessage[],
-    chromaCollectionName: string
+    collectionName: string,
+    signal?: AbortSignal
   ): Promise<RAGResponse> {
-    const correlationId = uuidv4();
+    const correlationId = crypto.randomUUID();
     const startTime = Date.now();
 
     try {
-      const hasDocuments = await this.checkDocumentsExist(chromaCollectionName);
+      const hasDocuments = vectorDBService.count(collectionName) > 0;
 
       if (!hasDocuments) {
-        const { ollamaChatService } = await import("./ollamaChat.service");
         const simpleAnswer = await ollamaChatService.handleSimpleQuery(
           query,
           "en",
-          chatHistory
+          chatHistory,
+          { signal }
         );
+        signal?.throwIfAborted();
 
         return {
           answer: simpleAnswer,
@@ -49,8 +51,8 @@ export class AsyncRAGOrchestratorService {
         };
       }
 
-      const { ollamaChatService } = await import("./ollamaChat.service");
-      const keywords = await ollamaChatService.extractKeywords(query);
+      const keywords = await ollamaChatService.extractKeywords(query, { signal });
+      signal?.throwIfAborted();
 
       const retrievalQuery =
         keywords.length > 0 ? `${query} ${keywords.join(" ")}` : query;
@@ -58,9 +60,11 @@ export class AsyncRAGOrchestratorService {
       const result = await decisionEngineService.handleRAGQuery(
         retrievalQuery,
         chatHistory,
-        chromaCollectionName,
-        query
+        collectionName,
+        query,
+        signal
       );
+      signal?.throwIfAborted();
 
       const response: RAGResponse = {
         answer: result.answer,
@@ -78,21 +82,14 @@ export class AsyncRAGOrchestratorService {
 
       return response;
     } catch (error: any) {
+      // An abandoned request is not a failed one: no apology to store.
+      signal?.throwIfAborted();
+      console.error("RAG query failed:", error.message);
       return this.buildErrorResponse(
         error.message,
         correlationId,
         Date.now() - startTime
       );
-    }
-  }
-
-  private async checkDocumentsExist(collectionName: string): Promise<boolean> {
-    try {
-      const collection = await vectorDBService.initCollection(collectionName);
-      const count = await collection.count();
-      return count > 0;
-    } catch (error) {
-      return false;
     }
   }
 
@@ -117,7 +114,6 @@ export class AsyncRAGOrchestratorService {
 
   async getHealthStatus() {
     try {
-      const { ollamaChatService } = await import("./ollamaChat.service");
       const ollamaStatus = await ollamaChatService.checkConnection();
 
       return {

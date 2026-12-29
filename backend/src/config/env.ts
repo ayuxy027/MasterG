@@ -1,97 +1,51 @@
-import dotenv from "dotenv";
-import path from "path";
-
-// Load environment variables (minimal - most values are hardcoded)
-dotenv.config();
+// Bun loads .env on its own.
 
 interface EnvConfig {
-  // Server
   PORT: number;
   NODE_ENV: string;
 
-  // ChromaDB
-  CHROMA_URL: string;
-  CHROMA_COLLECTION_NAME: string;
+  // Collection for document chunks in the vector store
+  VECTOR_COLLECTION: string;
 
-  // MongoDB
-  MONGODB_URI: string;
-
-  // File Storage
+  // File storage
   UPLOAD_DIR: string;
   MAX_FILE_SIZE: number;
 
-  // Chunking
-  CHUNK_SIZE: number;
-  CHUNK_OVERLAP: number;
-
-  // Query Optimization
-  ENABLE_QUERY_OPTIMIZATION: boolean;
-
-  // Ollama Configuration (local AI)
+  // Local models, through Ollama
   OLLAMA_URL: string;
   OLLAMA_CHAT_MODEL: string;
+  OLLAMA_NUM_CTX: number;
   OLLAMA_EMBED_MODEL: string;
 
-  // Legacy external APIs (kept for type compatibility; not used in fully-local mode)
-  OLLAMA_MODEL: string;
-  GEMMA_API_KEY: string;
-
-  // Groq API (for cloud mode - optional)
+  // Large, fast models on Groq, for Stitch. Optional. Used before the cloud GPU.
   GROQ_API_KEY: string;
 
-  // NLLB-200 Configuration (translation service)
-  NLLB_ENABLED: boolean;
+  // The same models on a cloud GPU (see gpu/). Optional.
+  REMOTE_GPU_URL: string;
+  REMOTE_GPU_KEY: string;
+  REMOTE_GPU_SECRET: string;
 
-  // Python Executable (for proxy services)
+  // Local translation with NLLB-200
+  NLLB_ENABLED: boolean;
   PYTHON_EXECUTABLE: string;
 }
 
-/**
- * ═══════════════════════════════════════════════════════════════════════════
- * HARDCODED CONFIGURATION - Fully local Ollama-based system
- * No external API keys required (Groq, Gemini, Google Cloud removed)
- * ═══════════════════════════════════════════════════════════════════════════
- */
 export const env: EnvConfig = {
-  // Server - Port 5001
   PORT: 5001,
   NODE_ENV: "development",
-
-  // ChromaDB - Local vector database
-  CHROMA_URL: "http://localhost:8000",
-  CHROMA_COLLECTION_NAME: "edu_notes",
-
-  // MongoDB - Local database
-  MONGODB_URI: "mongodb://localhost:27017/masterg",
-
-  // File Storage
+  VECTOR_COLLECTION: "edu_notes",
   UPLOAD_DIR: "./uploads",
-  MAX_FILE_SIZE: 31457280, // 30MB
-
-  // Chunking Configuration
-  CHUNK_SIZE: 1000,
-  CHUNK_OVERLAP: 200,
-
-  // Query Optimization
-  ENABLE_QUERY_OPTIMIZATION: true,
-
-  // Ollama Configuration (local AI - DeepSeek R1)
-  OLLAMA_URL: "http://localhost:11434",
+  MAX_FILE_SIZE: 30 * 1024 * 1024,
+  OLLAMA_URL: process.env.OLLAMA_URL || "http://localhost:11434",
   OLLAMA_CHAT_MODEL: "deepseek-r1:1.5b",
+  OLLAMA_NUM_CTX: Number(process.env.OLLAMA_NUM_CTX) || 8192,
   OLLAMA_EMBED_MODEL: "embeddinggemma:latest",
-
-  // Legacy external APIs (not actively used in local-only mode)
-  OLLAMA_MODEL: "deepseek-r1:1.5b",
-  GEMMA_API_KEY: process.env.GEMMA_API_KEY || "",
-
-  // Groq API (for cloud mode - optional)
-  GROQ_API_KEY: process.env.GROQ_API_KEY || "",
-
-  // NLLB-200 Configuration (translation)
-  NLLB_ENABLED: true,
-
-  // Python Executable
-  PYTHON_EXECUTABLE: "python3",
+  GROQ_API_KEY: (process.env.GROQ_API_KEY || "").trim(),
+  REMOTE_GPU_URL: process.env.REMOTE_GPU_URL || "",
+  REMOTE_GPU_KEY: process.env.REMOTE_GPU_KEY || "",
+  REMOTE_GPU_SECRET: process.env.REMOTE_GPU_SECRET || "",
+  NLLB_ENABLED: process.env.NLLB_ENABLED !== "false",
+  PYTHON_EXECUTABLE: process.env.PYTHON_EXECUTABLE || "python3",
 };
 
 export default env;

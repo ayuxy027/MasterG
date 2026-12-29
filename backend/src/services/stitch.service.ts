@@ -1,4 +1,4 @@
-import mongoose, { Schema, Document } from "mongoose";
+import { db, fromJson, now } from "../db";
 
 export interface StitchSessionData {
   userId: string;
@@ -17,258 +17,160 @@ export interface StitchSessionData {
   updatedAt: Date;
 }
 
-interface StitchSessionDocument extends Document {
-  userId: string;
-  sessionId: string;
-  sessionName?: string;
+export type StitchSessionUpdate = Partial<
+  Omit<StitchSessionData, "userId" | "sessionId" | "createdAt" | "updatedAt">
+>;
+
+interface StitchRow {
+  session_name: string | null;
   topic: string;
   grade: string;
   subject: string;
-  customGrade?: string;
-  customSubject?: string;
-  englishContent: string;
-  thinkingText?: string;
-  translatedContent: Record<string, string>;
-  markdownEnabled?: boolean;
-  createdAt: Date;
-  updatedAt: Date;
+  custom_grade: string | null;
+  custom_subject: string | null;
+  english_content: string;
+  thinking_text: string | null;
+  translations_json: string;
+  markdown_enabled: number;
+  created_at: number;
+  updated_at: number;
 }
 
-const stitchSessionSchema: any = new Schema(
-  {
-    userId: {
-      type: String,
-      required: true,
-      index: true,
-    },
-    sessionId: {
-      type: String,
-      required: true,
-      index: true,
-    },
-    sessionName: {
-      type: String,
-      default: null,
-    },
-    topic: {
-      type: String,
-      required: true,
-    },
-    grade: {
-      type: String,
-      required: true,
-    },
-    subject: {
-      type: String,
-      required: true,
-    },
-    customGrade: {
-      type: String,
-      default: null,
-    },
-    customSubject: {
-      type: String,
-      default: null,
-    },
-    englishContent: {
-      type: String,
-      required: true,
-      default: "",
-    },
-    thinkingText: {
-      type: String,
-      default: null,
-    },
-    translatedContent: {
-      type: Map,
-      of: String,
-      default: {},
-    },
-    markdownEnabled: {
-      type: Boolean,
-      default: false,
-    },
-  },
-  { timestamps: true }
-);
+function toSession(userId: string, sessionId: string, row: StitchRow): StitchSessionData {
+  return {
+    userId,
+    sessionId,
+    sessionName: row.session_name || undefined,
+    topic: row.topic,
+    grade: row.grade,
+    subject: row.subject,
+    customGrade: row.custom_grade || undefined,
+    customSubject: row.custom_subject || undefined,
+    englishContent: row.english_content,
+    thinkingText: row.thinking_text || undefined,
+    translatedContent: fromJson<Record<string, string>>(row.translations_json, {}),
+    markdownEnabled: row.markdown_enabled === 1,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
 
-// Create unique index on userId + sessionId
-stitchSessionSchema.index({ userId: 1, sessionId: 1 }, { unique: true });
+const findRow = (userId: string, sessionId: string): StitchRow | null =>
+  db
+    .query<StitchRow, { userId: string; sessionId: string }>(
+      `SELECT session_name, topic, grade, subject, custom_grade, custom_subject,
+              english_content, thinking_text, translations_json, markdown_enabled,
+              created_at, updated_at
+       FROM stitch_sessions WHERE user_id = $userId AND session_id = $sessionId`
+    )
+    .get({ userId, sessionId });
 
-const StitchSessionModel =
-  (mongoose.models.StitchSession as any) ||
-  mongoose.model("StitchSession", stitchSessionSchema);
+function autoName(row: StitchRow): string | null {
+  if (!row.topic) return null;
+  const grade = row.custom_grade || (row.grade ? `Class ${row.grade}` : "");
+  const subject = row.custom_subject || row.subject || "General";
+  return `${row.topic}${grade ? ` - ${grade}` : ""} - ${subject}`;
+}
 
-export class StitchService {
-  /**
-   * Get or create a Stitch session
-   */
-  async getOrCreateSession(
-    userId: string,
-    sessionId: string
-  ): Promise<StitchSessionData> {
-    try {
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Returning empty session.");
-        throw new Error("MongoDB not connected");
-      }
+/** Apply the fields that were sent with a usable type; keep all the others. */
+function merge(row: StitchRow, data: StitchSessionUpdate): StitchRow {
+  const next = { ...row };
+  const input = data as Record<string, unknown>;
 
-      let session = await StitchSessionModel.findOne({
-        userId,
-        sessionId,
-      }).lean();
-
-      if (!session) {
-        const newSession = await StitchSessionModel.create({
-          userId,
-          sessionId,
-          topic: "",
-          grade: "",
-          subject: "",
-          englishContent: "",
-          translatedContent: {},
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-
-        console.log(`📁 Created new Stitch session (${userId}/${sessionId})`);
-        session = newSession.toObject();
-      }
-
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        topic: session.topic || "",
-        grade: session.grade || "",
-        subject: session.subject || "",
-        customGrade: session.customGrade || undefined,
-        customSubject: session.customSubject || undefined,
-        englishContent: session.englishContent || "",
-        thinkingText: session.thinkingText || undefined,
-        translatedContent: session.translatedContent
-          ? Object.fromEntries(
-              session.translatedContent instanceof Map
-                ? session.translatedContent
-                : Object.entries(session.translatedContent)
-            )
-          : {},
-        markdownEnabled: session.markdownEnabled || false,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error getting/creating Stitch session:", error);
-      throw new Error("Failed to access Stitch session");
-    }
+  for (const [field, column] of [
+    ["topic", "topic"],
+    ["grade", "grade"],
+    ["subject", "subject"],
+    ["englishContent", "english_content"],
+  ] as const) {
+    const value = input[field];
+    if (typeof value === "string" || typeof value === "number") next[column] = String(value);
   }
 
+  for (const [field, column] of [
+    ["customGrade", "custom_grade"],
+    ["customSubject", "custom_subject"],
+    ["thinkingText", "thinking_text"],
+  ] as const) {
+    const value = input[field];
+    if (typeof value === "string" || value === null) next[column] = value as string | null;
+  }
+
+  const translations = input.translatedContent;
+  if (translations && typeof translations === "object" && !Array.isArray(translations)) {
+    next.translations_json = JSON.stringify(
+      Object.fromEntries(
+        Object.entries(translations).filter(([, text]) => typeof text === "string")
+      )
+    );
+  }
+
+  if (typeof data.markdownEnabled === "boolean") {
+    next.markdown_enabled = data.markdownEnabled ? 1 : 0;
+  }
+
+  // A name the user chose survives auto-save; a generated one follows the topic.
+  if (typeof data.sessionName === "string" && data.sessionName) {
+    next.session_name = data.sessionName;
+  } else if (!row.session_name || row.session_name === autoName(row)) {
+    next.session_name = autoName(next) ?? row.session_name;
+  }
+
+  return next;
+}
+
+export class StitchService {
   /**
    * Save or update a Stitch session
    */
   async saveSession(
     userId: string,
     sessionId: string,
-    data: Partial<Omit<StitchSessionData, "userId" | "sessionId" | "createdAt" | "updatedAt">>
+    data: StitchSessionUpdate
   ): Promise<StitchSessionData> {
-    try {
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Session not saved.");
-        // Return a mock session instead of throwing to allow graceful degradation
-        return {
-          userId,
-          sessionId,
-          sessionName: data.sessionName,
-          topic: data.topic || "",
-          grade: data.grade || "",
-          subject: data.subject || "",
-          customGrade: data.customGrade,
-          customSubject: data.customSubject,
-          englishContent: data.englishContent || "",
-          thinkingText: data.thinkingText,
-          translatedContent: data.translatedContent || {},
-          markdownEnabled: data.markdownEnabled || false,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        };
-      }
-
-      // Validate required fields
-      if (!userId || !sessionId) {
-        throw new Error("userId and sessionId are required");
-      }
-
-      // Auto-generate session name if not provided
-      let sessionName = data.sessionName;
-      if (!sessionName && data.topic) {
-        const gradeLabel = data.customGrade || (data.grade ? `Class ${data.grade}` : "");
-        const subjectLabel = data.customSubject || data.subject || "General";
-        sessionName = `${data.topic}${gradeLabel ? ` - ${gradeLabel}` : ""} - ${subjectLabel}`;
-      }
-
-      const updateData: any = {
-        ...data,
-        sessionName,
-        updatedAt: new Date(),
-      };
-
-      // Convert translatedContent object to Map format for MongoDB
-      if (data.translatedContent && typeof data.translatedContent === 'object') {
-        updateData.translatedContent = new Map(Object.entries(data.translatedContent));
-      }
-
-      const session = await StitchSessionModel.findOneAndUpdate(
-        { userId, sessionId },
-        { $set: updateData },
-        { upsert: true, new: true, lean: true }
+    const save = db.transaction(() => {
+      const time = now();
+      const row = merge(
+        findRow(userId, sessionId) ?? {
+          session_name: null,
+          topic: "",
+          grade: "",
+          subject: "",
+          custom_grade: null,
+          custom_subject: null,
+          english_content: "",
+          thinking_text: null,
+          translations_json: "{}",
+          markdown_enabled: 0,
+          created_at: time,
+          updated_at: time,
+        },
+        data
       );
+      row.updated_at = time;
 
-      console.log(`💾 Stitch session saved (${userId}/${sessionId})`);
+      db.query(
+        `INSERT INTO stitch_sessions (
+           user_id, session_id, session_name, topic, grade, subject, custom_grade,
+           custom_subject, english_content, thinking_text, translations_json,
+           markdown_enabled, created_at, updated_at
+         ) VALUES (
+           $userId, $sessionId, $session_name, $topic, $grade, $subject, $custom_grade,
+           $custom_subject, $english_content, $thinking_text, $translations_json,
+           $markdown_enabled, $created_at, $updated_at
+         )
+         ON CONFLICT (user_id, session_id) DO UPDATE SET
+           session_name = excluded.session_name, topic = excluded.topic,
+           grade = excluded.grade, subject = excluded.subject,
+           custom_grade = excluded.custom_grade, custom_subject = excluded.custom_subject,
+           english_content = excluded.english_content, thinking_text = excluded.thinking_text,
+           translations_json = excluded.translations_json,
+           markdown_enabled = excluded.markdown_enabled, updated_at = excluded.updated_at`
+      ).run({ userId, sessionId, ...row });
 
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        topic: session.topic || "",
-        grade: session.grade || "",
-        subject: session.subject || "",
-        customGrade: session.customGrade || undefined,
-        customSubject: session.customSubject || undefined,
-        englishContent: session.englishContent || "",
-        thinkingText: session.thinkingText || undefined,
-        translatedContent: session.translatedContent
-          ? Object.fromEntries(
-              session.translatedContent instanceof Map
-                ? session.translatedContent
-                : Object.entries(session.translatedContent)
-            )
-          : {},
-        markdownEnabled: session.markdownEnabled || false,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error saving Stitch session:", error);
-      // Return mock session on error for graceful degradation
-      return {
-        userId,
-        sessionId,
-        sessionName: data.sessionName,
-        topic: data.topic || "",
-        grade: data.grade || "",
-        subject: data.subject || "",
-        customGrade: data.customGrade,
-        customSubject: data.customSubject,
-        englishContent: data.englishContent || "",
-        thinkingText: data.thinkingText,
-        translatedContent: data.translatedContent || {},
-        markdownEnabled: data.markdownEnabled || false,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-    }
+      return toSession(userId, sessionId, row);
+    });
+    return save();
   }
 
   /**
@@ -278,48 +180,8 @@ export class StitchService {
     userId: string,
     sessionId: string
   ): Promise<StitchSessionData | null> {
-    try {
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Returning null.");
-        return null;
-      }
-
-      const session = await StitchSessionModel.findOne({
-        userId,
-        sessionId,
-      }).lean();
-
-      if (!session) {
-        return null;
-      }
-
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        topic: session.topic || "",
-        grade: session.grade || "",
-        subject: session.subject || "",
-        customGrade: session.customGrade || undefined,
-        customSubject: session.customSubject || undefined,
-        englishContent: session.englishContent || "",
-        thinkingText: session.thinkingText || undefined,
-        translatedContent: session.translatedContent
-          ? Object.fromEntries(
-              session.translatedContent instanceof Map
-                ? session.translatedContent
-                : Object.entries(session.translatedContent)
-            )
-          : {},
-        markdownEnabled: session.markdownEnabled || false,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error getting Stitch session:", error);
-      return null;
-    }
+    const row = findRow(userId, sessionId);
+    return row ? toSession(userId, sessionId, row) : null;
   }
 
   /**
@@ -338,67 +200,36 @@ export class StitchService {
       updatedAt: Date;
     }>
   > {
-    try {
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Returning empty sessions list.");
-        return [];
-      }
+    // The list needs two facts about the content, not the content itself
+    const rows = db
+      .query<any, { userId: string }>(
+        `SELECT session_id, session_name, topic, grade, subject, created_at, updated_at,
+                trim(english_content, char(9, 10, 11, 12, 13, 32)) <> '' AS has_content,
+                (SELECT count(*) FROM json_each(translations_json)) AS translation_count
+         FROM stitch_sessions WHERE user_id = $userId ORDER BY updated_at DESC`
+      )
+      .all({ userId });
 
-      const sessions = await StitchSessionModel.find({ userId })
-        .sort({ updatedAt: -1 })
-        .lean();
-
-      return sessions.map((s: any) => ({
-        sessionId: s.sessionId,
-        sessionName: s.sessionName || undefined,
-        topic: s.topic || "",
-        grade: s.grade || "",
-        subject: s.subject || "",
-        hasContent: !!(s.englishContent && s.englishContent.trim()),
-        translationCount: s.translatedContent
-          ? Object.keys(
-              s.translatedContent instanceof Map
-                ? Object.fromEntries(s.translatedContent)
-                : s.translatedContent
-            ).length
-          : 0,
-        createdAt: s.createdAt,
-        updatedAt: s.updatedAt,
-      }));
-    } catch (error) {
-      console.error("Error getting all user Stitch sessions:", error);
-      return [];
-    }
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      sessionName: row.session_name || undefined,
+      topic: row.topic,
+      grade: row.grade,
+      subject: row.subject,
+      hasContent: row.has_content === 1,
+      translationCount: row.translation_count,
+      createdAt: new Date(row.created_at),
+      updatedAt: new Date(row.updated_at),
+    }));
   }
 
   /**
    * Delete a Stitch session
    */
   async deleteSession(userId: string, sessionId: string): Promise<void> {
-    try {
-      // Validate inputs
-      if (!userId || !sessionId) {
-        throw new Error("userId and sessionId are required");
-      }
-
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Session not deleted.");
-        return;
-      }
-
-      const result = await StitchSessionModel.deleteOne({ userId, sessionId });
-      
-      if (result.deletedCount === 0) {
-        console.warn(`Session not found for deletion (${userId}/${sessionId})`);
-      } else {
-        console.log(`🗑️  Stitch session deleted (${userId}/${sessionId})`);
-      }
-    } catch (error) {
-      console.error("Error deleting Stitch session:", error);
-      throw new Error("Failed to delete Stitch session");
-    }
+    db.query(
+      "DELETE FROM stitch_sessions WHERE user_id = $userId AND session_id = $sessionId"
+    ).run({ userId, sessionId });
   }
 
   /**
@@ -409,28 +240,11 @@ export class StitchService {
     sessionId: string,
     sessionName: string
   ): Promise<void> {
-    try {
-      // Check if MongoDB is connected
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Session name not saved.");
-        return;
-      }
-
-      await StitchSessionModel.findOneAndUpdate(
-        { userId, sessionId },
-        { $set: { sessionName, updatedAt: new Date() } },
-        { upsert: false }
-      );
-
-      console.log(
-        `📝 Stitch session name updated: "${sessionName}" (${userId}/${sessionId})`
-      );
-    } catch (error) {
-      console.error("Error updating Stitch session name:", error);
-      throw new Error("Failed to update Stitch session name");
-    }
+    db.query(
+      `UPDATE stitch_sessions SET session_name = $sessionName, updated_at = $time
+       WHERE user_id = $userId AND session_id = $sessionId`
+    ).run({ userId, sessionId, sessionName, time: now() });
   }
 }
 
 export const stitchService = new StitchService();
-

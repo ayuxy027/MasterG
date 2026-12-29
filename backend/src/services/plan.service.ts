@@ -1,68 +1,61 @@
-import { documentService } from "./document.service";
+import { fitTokens } from "../utils/tokenCounter";
+import { RAG_CONSTANTS } from "../config/ragConstants";
+import { db, fromJson, now } from "../db";
+import { HttpStatusError } from "../http";
 import { ollamaChatService } from "./ollamaChat.service";
-// import { PlanModel } from "../models/plan.model"; // Will solve import later
-import mongoose from "mongoose";
-import { nllbService } from "./nllb.service";
+import { translationService } from "./translation.service";
 import { languageService } from "./language.service";
 
-// Define the interface for the document
-interface IPlan extends mongoose.Document {
-  sessionId: string;
-  userId: string;
+/** Characters read from the documents, before they are cut to what the model can hold. */
+const MAX_PLAN_CONTEXT = 25001;
+
+export interface Plan {
+  id: number;
   generatedPlan: string;
-  translations: Map<string, string>;
+  translations: Record<string, string>;
   createdAt: Date;
 }
 
-// Define the schema
-const PlanSchema = new mongoose.Schema<IPlan>({
-  sessionId: { type: String, required: true },
-  userId: { type: String, required: true },
-  generatedPlan: { type: String, required: true },
-  translations: { type: Map, of: String, default: {} },
-  createdAt: { type: Date, default: Date.now },
-});
-// Create or retrieve the model with proper typing
-const PlanModel = (mongoose.models.Plan ||
-  mongoose.model("Plan", PlanSchema)) as any;
+interface PlanRow {
+  id: number;
+  generated_plan: string;
+  translations_json: string;
+  created_at: number;
+}
+
+/** The session's document text, read page by page only as far as it is used. */
+function sessionContext(userId: string, sessionId: string): string {
+  const pages = db
+    .query<{ fileId: string; content: string }, any>(
+      `SELECT d.file_id AS fileId, substr(p.content, 1, ${MAX_PLAN_CONTEXT}) AS content
+       FROM documents d JOIN document_pages p ON p.file_id = d.file_id
+       WHERE d.user_id = $userId AND d.session_id = $sessionId
+       ORDER BY d.file_id, p.page_number`
+    )
+    .iterate({ userId, sessionId });
+
+  let context = "";
+  let currentFile: string | undefined;
+  for (const { fileId, content } of pages) {
+    context += fileId === currentFile ? "\n\n" : `\n\n--- Document: ${fileId} ---\n`;
+    context += content;
+    currentFile = fileId;
+    if (context.length >= MAX_PLAN_CONTEXT) break;
+  }
+  return fitTokens(context, RAG_CONSTANTS.MAX_DOC_TOK);
+}
 
 export class PlanService {
   /**
    * Generate a comprehensive study plan / detailed prompt from all documents
    */
-  async generatePlan(userId: string, sessionId: string): Promise<string> {
+  async generatePlan(userId: string, sessionId: string, signal?: AbortSignal): Promise<string> {
     try {
-      // 1. Fetch all documents for the session
-      // We use the file info to get IDs, then fetch full content
-      const sessionDocs = await documentService.getSessionDocuments(
-        userId,
-        sessionId
-      );
-
-      if (!sessionDocs || sessionDocs.length === 0) {
+      const context = sessionContext(userId, sessionId);
+      if (!context) {
         throw new Error("No documents found. Please upload documents first.");
       }
 
-      const fileIds = sessionDocs.map((d) => d.fileId);
-      const contentMap = await documentService.getDocumentsByFileIds(fileIds);
-
-      let fullContext = "";
-      for (const [fileId, content] of contentMap.entries()) {
-        fullContext += `\n\n--- Document: ${fileId} ---\n${content}`;
-      }
-
-      if (fullContext.trim().length === 0) {
-        throw new Error("Documents empty. Cannot generate plan.");
-      }
-
-      // Truncate context if too massive (DeepSeek 1.5B has limits, maybe 32k context?)
-      // Let's safecap at around 150,000 chars (~30-40k tokens) if possible, or less for safety.
-      // Deepseek 1.5B might be 4k-8k. Let's be conservative: 12000 chars.
-      // User asked for "complete txt". If local model supports it, great.
-      // I'll cap at 20,000 chars for now to prevent OOM/timeouts on local.
-      const efficientContext = fullContext.substring(0, 25001);
-
-      // 2. Construct Planner Prompt
       const plannerPrompt = `You are an expert Study Planner and Prompt Engineer.
       
       Your task is to analyze the provided learning material and create a "Master Prompt" that will help a student learn this content perfectly.
@@ -83,84 +76,77 @@ export class PlanService {
       Just give me the DETAILED PROMPT, nothing else.
       
       # DOCUMENT CONTENT:
-      ${efficientContext}
+      ${context}
       `;
 
-      // 3. Call DeepSeek with proper method
-      const result = await ollamaChatService.generateWithMaxOutput(
-        plannerPrompt,
-        8000
-      );
-      const generatedPlan = result.answer;
-
-      // 4. Save Plan
-      await PlanModel.create({
-        userId,
-        sessionId,
-        generatedPlan,
-        translations: {},
+      const { answer } = await ollamaChatService.generateWithMaxOutput(plannerPrompt, 8000, {
+        signal,
       });
+      if (!answer) throw new Error("The model returned an empty plan");
+      if (!sessionContext(userId, sessionId)) {
+        throw new Error("The documents were deleted while the plan was being written");
+      }
 
-      return generatedPlan;
+      db.query(
+        `INSERT INTO plans (user_id, session_id, generated_plan, created_at)
+         VALUES ($userId, $sessionId, $plan, $at)`
+      ).run({ userId, sessionId, plan: answer, at: now() });
+
+      return answer;
     } catch (error: any) {
-      console.error("Plan generation failed:", error);
+      console.error("Plan generation failed:", error.message);
       throw new Error(`Failed to generate plan: ${error.message}`);
     }
   }
 
-  async getLatestPlan(
-    userId: string,
-    sessionId: string
-  ): Promise<IPlan | null> {
-    const plan = await PlanModel.findOne({ userId, sessionId }).sort({
-      createdAt: -1,
-    });
-    return plan;
+  async getLatestPlan(userId: string, sessionId: string): Promise<Plan | null> {
+    const row = db
+      .query<PlanRow, any>(
+        `SELECT id, generated_plan, translations_json, created_at FROM plans
+         WHERE user_id = $userId AND session_id = $sessionId ORDER BY id DESC LIMIT 1`
+      )
+      .get({ userId, sessionId });
+    return row
+      ? {
+          id: row.id,
+          generatedPlan: row.generated_plan,
+          translations: fromJson(row.translations_json, {}),
+          createdAt: new Date(row.created_at),
+        }
+      : null;
   }
 
   async translatePlan(
     userId: string,
     sessionId: string,
     targetLang: string,
-    sourceLang: string = "en"
+    signal?: AbortSignal
   ): Promise<string> {
-    const plan = await this.getLatestPlan(userId, sessionId);
+    // Accepts an app code ("hi") or an NLLB code ("hin_Deva").
+    const isNllbCode = /^[a-z]{3}_[A-Z][a-z]{3}$/.test(targetLang);
+    const target = isNllbCode ? targetLang : languageService.toNLLBCode(targetLang as any);
 
+    const plan = await this.getLatestPlan(userId, sessionId);
     if (!plan) {
       throw new Error("No plan found for this session.");
     }
+    if (target === "eng_Latn") return plan.generatedPlan;
 
-    const normalizedTarget =
-      languageService.toNLLBCode(targetLang as any) || targetLang;
-    const normalizedSource =
-      languageService.toNLLBCode(sourceLang as any) || "eng_Latn";
+    const stored = plan.translations[targetLang] || plan.translations[target];
+    if (stored) return stored;
 
-    // Check if translation exists
-    if (plan.translations) {
-      if (plan.translations.get(targetLang))
-        return plan.translations.get(targetLang)!;
-      if (plan.translations.get(normalizedTarget))
-        return plan.translations.get(normalizedTarget)!;
-    }
-
-    // Generate translation
-    const translatedText = await nllbService.translate(plan.generatedPlan, {
-      srcLang: normalizedSource,
-      tgtLang: normalizedTarget,
+    const translated = await translationService.translate(plan.generatedPlan, {
+      srcLang: "eng_Latn",
+      tgtLang: target,
+      signal,
     });
 
-    // Save translation
-    if (!plan.translations) {
-      plan.translations = new Map();
-    }
-    plan.translations.set(targetLang, translatedText);
+    // One statement, so translations into two languages cannot overwrite each other.
+    db.query(
+      "UPDATE plans SET translations_json = json_set(translations_json, $path, $text) WHERE id = $id"
+    ).run({ path: `$."${targetLang}"`, text: translated, id: plan.id });
 
-    await PlanModel.updateOne(
-      { _id: plan._id },
-      { $set: { [`translations.${targetLang}`]: translatedText } }
-    );
-
-    return translatedText;
+    return translated;
   }
 
   /**
@@ -170,7 +156,8 @@ export class PlanService {
     topic: string,
     context: string,
     documentId: string,
-    grade?: string
+    grade?: string,
+    signal?: AbortSignal
   ): Promise<string> {
     try {
       // Get detailed grade-specific learning approach
@@ -207,11 +194,8 @@ EXAMPLE:
         gradeConfig.exampleType
       } examples. How does this apply in real life?"`;
 
-      console.log(
-        `📝 Optimizing prompt for Class ${gradeLevel} (${gradeConfig.level}): ${topic}`
-      );
-      // Increase token limit to allow for both DeepSeek's thinking process AND actual response
-      const result = await ollamaChatService.generateWithMaxOutput(prompt, 400);
+      // Room for both DeepSeek's thinking and the answer
+      const result = await ollamaChatService.generateWithMaxOutput(prompt, 400, { signal });
       const optimizedPrompt = result.answer;
 
       // Clean up the response to ensure no leftover thinking tags or markdown blocks
@@ -222,10 +206,6 @@ EXAMPLE:
         (cleaned.length > 500 && cleaned.includes("user wants")) ||
         cleaned.includes("I need to")
       ) {
-        console.warn(
-          "⚠️ Response appears to be thinking text only, using detailed fallback"
-        );
-        const gradeConfig = this.getGradeSpecificConfig(grade || "12");
         return `Explain ${topic} to me as a Class ${
           grade || "12"
         } student. Focus on the fundamental concepts using ${
@@ -255,18 +235,13 @@ EXAMPLE:
 
       const finalPrompt =
         cleaned.trim() ||
-        `Explain the concept of ${topic} for a Class ${
-          grade || "12"
-        } student. Use ${
-          this.getGradeSpecificConfig(grade || "12").vocabulary
-        } language with ${
-          this.getGradeSpecificConfig(grade || "12").exampleType
-        } examples.`;
+        `Explain the concept of ${topic} for a Class ${gradeLevel} student. Use ${
+          gradeConfig.vocabulary
+        } language with ${gradeConfig.exampleType} examples.`;
 
-      console.log(`✅ Optimized prompt ready (${finalPrompt.length} chars)`);
       return finalPrompt;
     } catch (error: any) {
-      console.error("❌ Prompt optimization failed:", error.message);
+      console.error("Prompt optimization failed:", error.message);
       const gradeConfig = this.getGradeSpecificConfig(grade || "12");
       return `Explain ${topic} to me as a Class ${
         grade || "12"

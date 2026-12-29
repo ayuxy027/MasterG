@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 
 interface TextViewerProps {
     url: string;
-    content?: string;
     fileName: string;
 }
 
@@ -10,31 +9,27 @@ interface TextViewerProps {
  * Text Viewer Component
  * Displays plain text files with line numbers (light theme)
  */
-const TextViewer: React.FC<TextViewerProps> = ({ url, content: initialContent, fileName }) => {
-    const [content, setContent] = useState<string>(initialContent || '');
-    const [isLoading, setIsLoading] = useState(!initialContent);
+const TextViewer: React.FC<TextViewerProps> = ({ url, fileName }) => {
+    const [content, setContent] = useState<string>('');
+    const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [showLineNumbers, setShowLineNumbers] = useState(true);
 
-    const fetchContent = useCallback(async () => {
-        try {
-            setIsLoading(true);
-            const response = await fetch(url);
-            if (!response.ok) throw new Error('Failed to load file');
-            const text = await response.text();
-            setContent(text);
-        } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Failed to load content');
-        } finally {
-            setIsLoading(false);
-        }
-    }, [url]);
-
     useEffect(() => {
-        if (!initialContent && url) {
-            fetchContent();
-        }
-    }, [url, initialContent, fetchContent]);
+        const controller = new AbortController();
+        (async () => {
+            try {
+                const response = await fetch(url, { signal: controller.signal });
+                if (!response.ok) throw new Error('Failed to load file');
+                setContent(await response.text());
+            } catch (err: unknown) {
+                if (controller.signal.aborted) return;
+                setError(err instanceof Error ? err.message : 'Failed to load content');
+            }
+            setIsLoading(false);
+        })();
+        return () => controller.abort();
+    }, [url]);
 
     const copyToClipboard = () => {
         navigator.clipboard.writeText(content);

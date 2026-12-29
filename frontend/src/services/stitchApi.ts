@@ -1,74 +1,49 @@
-import { API_BASE_URL as ROOT_URL } from "../config/api";
-import { translateLong } from "./translateClient";
+import { API_BASE_URL } from "../config/api";
+import { readSSE } from "../utils/sse";
 
-const API_BASE_URL = `${ROOT_URL}/api`;
+export type ModelMode = "local" | "cloud";
+export type CloudState = "unconfigured" | "asleep" | "starting" | "ready" | "unavailable";
 
-export interface StitchGenerateRequest {
+export interface CloudStatus {
+  /** Large models on Groq, or the local models on a GPU that starts on demand. */
+  provider: "groq" | "gpu";
+  model: string;
+  state: CloudState;
+  error?: string;
+}
+
+export interface StitchStatus {
+  local: {
+    chat: "ready" | "missing" | "offline";
+    chatModel: string;
+    translation: "disabled" | "missing" | "stopped" | "running" | "failed";
+  };
+  cloud: CloudStatus;
+}
+
+export interface LessonRequest {
   topic: string;
   grade: string;
   subject: string;
-  mode?: "local" | "cloud"; // "local" for Ollama, "cloud" for Groq
-  culturalContext?: boolean;
 }
 
-export interface StitchGenerateResponse {
-  success: boolean;
-  content?: string;
-  metadata?: {
-    topic: string;
-    grade: string;
-    subject: string;
-    mode?: "local" | "cloud";
-    generatedAt: string;
-  };
-  error?: string;
+export interface RunOptions {
+  mode: ModelMode;
+  /** Let the model reason before it answers: slower, sometimes better. */
+  think?: boolean;
 }
 
-export interface StitchStatusResponse {
-  success: boolean;
-  connected: boolean;
-  models: Array<{
-    name: string;
-    size: number;
-    modified: string;
-  }>;
-  error?: string;
-}
+export type StitchEvent =
+  | { type: "status"; state: "starting" | "ready" }
+  | { type: "thinking" | "response"; content: string }
+  | { type: "complete"; content: string; thinkingText: string }
+  | { type: "error"; error: string };
 
-export interface StitchModel {
-  name: string;
-  size: number;
-  modified: string;
-  details?: {
-    parent_model: string;
-    format: string;
-    family: string;
-    parameter_size: string;
-    quantization_level: string;
-  };
-}
-
-export interface StitchTranslateRequest {
-  text: string;
-  sourceLanguage: string;
-  targetLanguage: string;
-  mode?: "local" | "cloud"; // "local" for NLLB, "cloud" for Groq
-}
-
-export interface StitchTranslateResponse {
-  success: boolean;
-  translated?: string;
-  error?: string;
-}
-
-export interface StitchTranslateStreamChunk {
-  success: boolean;
-  type?: "chunk" | "complete" | "error";
-  index?: number;
-  total?: number;
-  translated?: string;
-  error?: string;
-}
+export type TranslationEvent =
+  | { type: "status"; state: "starting" | "ready" }
+  | { type: "progress"; text: string; done: number; total: number }
+  | { type: "complete"; text: string }
+  | { type: "error"; error: string };
 
 export interface StitchSession {
   userId: string;
@@ -82,10 +57,13 @@ export interface StitchSession {
   englishContent: string;
   thinkingText?: string;
   translatedContent: Record<string, string>;
-  markdownEnabled?: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
+export type StitchSessionData = Partial<
+  Omit<StitchSession, "userId" | "sessionId" | "createdAt" | "updatedAt">
+>;
 
 export interface StitchSessionListItem {
   sessionId: string;
@@ -100,397 +78,103 @@ export interface StitchSessionListItem {
 }
 
 export class StitchApiError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly status?: number) {
     super(message);
     this.name = "StitchApiError";
   }
 }
 
-class StitchApi {
-  async checkStatus(): Promise<StitchStatusResponse> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/status`, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      return await response.json();
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to check Ollama status"
-      );
-    }
-  }
-
-  async listModels(): Promise<StitchModel[]> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/models`, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      const data = await response.json();
-      return data.models || [];
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to list models"
-      );
-    }
-  }
-
-  async generateContent(
-    request: StitchGenerateRequest
-  ): Promise<StitchGenerateResponse> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/generate`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      return await response.json();
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to generate content"
-      );
-    }
-  }
-
-  async translateContent(
-    request: StitchTranslateRequest & { signal?: AbortSignal }
-  ): Promise<StitchTranslateResponse> {
-    const { text, sourceLanguage, targetLanguage, mode, signal } = request;
-    if (!text) {
-      throw new StitchApiError("Text is required for translation");
-    }
-    const result = await translateLong({
-      text,
-      sourceLanguage: sourceLanguage ?? "en",
-      targetLanguage: targetLanguage ?? "hi",
-      mode: mode === "cloud" ? "cloud" : "local",
+async function request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/stitch${path}`, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
-
-    if (!result.success || !result.translated) {
-      throw new StitchApiError(result.error || "Failed to translate content");
-    }
-
-    return { success: true, translated: result.translated };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new StitchApiError("Cannot reach the MasterG server. Check that it is running.");
   }
-
-  /**
-   * Stream translation sentence-by-sentence using SSE-style POST response.
-   * Calls onChunk for every server event (chunk, complete, error).
-   */
-  async translateContentStream(
-    request: StitchTranslateRequest,
-    onChunk: (chunk: StitchTranslateStreamChunk) => void
-  ): Promise<void> {
-    let response: Response;
-    try {
-      response = await fetch(`${API_BASE_URL}/stitch/translate`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ ...request, stream: true }),
-      });
-    } catch (error) {
-      onChunk({
-        success: false,
-        type: "error",
-        error:
-          error instanceof Error
-            ? error.message
-            : "Failed to start streaming translation",
-      });
-      return;
-    }
-
-    if (!response.ok || !response.body) {
-      let errMsg = `HTTP ${response.status}: ${response.statusText}`;
-      try {
-        const data = await response.json();
-        if (data && data.error) {
-          errMsg = data.error;
-        }
-      } catch {
-        // ignore JSON parse error, keep default message
-      }
-      onChunk({
-        success: false,
-        type: "error",
-        error: errMsg,
-      });
-      return;
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      // SSE events are separated by double newline
-      let sepIndex = buffer.indexOf("\n\n");
-      while (sepIndex !== -1) {
-        const rawEvent = buffer.slice(0, sepIndex).trim();
-        buffer = buffer.slice(sepIndex + 2);
-
-        if (rawEvent.startsWith("data:")) {
-          const jsonPart = rawEvent.slice(5).trim();
-          try {
-            const parsed = JSON.parse(jsonPart) as StitchTranslateStreamChunk;
-            onChunk(parsed);
-          } catch (error) {
-            onChunk({
-              success: false,
-              type: "error",
-              error:
-                error instanceof Error
-                  ? `Failed to parse stream chunk: ${error.message}`
-                  : "Failed to parse stream chunk",
-            });
-          }
-        }
-
-        sepIndex = buffer.indexOf("\n\n");
-      }
-    }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new StitchApiError(data?.error || `Request failed (${response.status})`, response.status);
   }
-
-  async checkGroqStatus(): Promise<{
-    success: boolean;
-    connected: boolean;
-    message?: string;
-  }> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/status/groq`, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      return await response.json();
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to check Groq status"
-      );
-    }
-  }
-
-  async checkNLLBStatus(): Promise<{
-    success: boolean;
-    connected: boolean;
-    enabled: boolean;
-    message?: string;
-    error?: string;
-  }> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/status/nllb`, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        return {
-          success: false,
-          connected: false,
-          enabled: true,
-          error: errorData.error || `HTTP ${response.status}: ${response.statusText}`,
-        };
-      }
-
-      return await response.json();
-    } catch (error) {
-      return {
-        success: false,
-        connected: false,
-        enabled: true,
-        error: error instanceof Error ? error.message : "NLLB service unavailable",
-      };
-    }
-  }
-
-  async getAllSessions(userId: string): Promise<StitchSessionListItem[]> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/stitch/sessions/${userId}`, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-        },
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      const data = await response.json();
-      return data.sessions || [];
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to get sessions"
-      );
-    }
-  }
-
-  async getSessionDetails(
-    userId: string,
-    sessionId: string
-  ): Promise<StitchSession> {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/stitch/sessions/${userId}/${sessionId}`,
-        {
-          method: "GET",
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      const data = await response.json();
-      return data.session;
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to get session"
-      );
-    }
-  }
-
-  async saveSession(
-    userId: string,
-    sessionId: string,
-    sessionData: Partial<Omit<StitchSession, "userId" | "sessionId" | "createdAt" | "updatedAt">>
-  ): Promise<StitchSession> {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/stitch/sessions/${userId}/${sessionId}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(sessionData),
-        }
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-
-      const data = await response.json();
-      return data.session;
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to save session"
-      );
-    }
-  }
-
-  async deleteSession(userId: string, sessionId: string): Promise<void> {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/stitch/sessions/${userId}/${sessionId}`,
-        {
-          method: "DELETE",
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new StitchApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-    } catch (error) {
-      if (error instanceof StitchApiError) {
-        throw error;
-      }
-      throw new StitchApiError(
-        error instanceof Error ? error.message : "Failed to delete session"
-      );
-    }
-  }
+  return response;
 }
 
-export const stitchAPI = new StitchApi();
+const json = async <T>(...args: Parameters<typeof request>): Promise<T> => (await request(...args)).json();
 
+/** Send events to `onEvent`. Throws on an error event, or if the stream ends before "complete". */
+async function stream<T extends { type: string }>(
+  path: string,
+  body: object,
+  onEvent: (event: T) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const response = await request("POST", path, { ...body, stream: true }, signal);
+  let complete = false;
+  await readSSE<T>(response.body!, (event) => {
+    if (signal?.aborted) return;
+    if (event.type === "error") throw new StitchApiError((event as unknown as { error: string }).error);
+    if (event.type === "complete") complete = true;
+    onEvent(event);
+  });
+  signal?.throwIfAborted();
+  if (!complete) throw new StitchApiError("The connection was lost before the end.");
+}
+
+const sessionPath = (userId: string, sessionId = "") =>
+  `/sessions/${encodeURIComponent(userId)}${sessionId && `/${encodeURIComponent(sessionId)}`}`;
+
+export const stitchAPI = {
+  status: () => json<StitchStatus & { connected: boolean }>("GET", "/status"),
+
+  /** Load a model before it is needed. */
+  warm: (mode: ModelMode, model: "chat" | "translation" = "chat") =>
+    json<{ cloud: CloudStatus }>("POST", "/warm", { mode, model }),
+
+  generate: (lesson: LessonRequest, options: RunOptions, onEvent: (event: StitchEvent) => void, signal?: AbortSignal) =>
+    stream("/generate", { ...lesson, ...options }, onEvent, signal),
+
+  refine: (
+    content: string,
+    refineQuery: string,
+    options: RunOptions,
+    onEvent: (event: StitchEvent) => void,
+    signal?: AbortSignal
+  ) => stream("/refine", { content, refineQuery, ...options }, onEvent, signal),
+
+  translate: (
+    text: string,
+    targetLanguage: string,
+    mode: ModelMode,
+    onEvent: (event: TranslationEvent) => void,
+    signal?: AbortSignal
+  ) => stream("/translate", { text, targetLanguage, mode }, onEvent, signal),
+
+  /** A finished translation, for short text. */
+  async translateText(
+    text: string,
+    targetLanguage: string,
+    { sourceLanguage = "en", signal }: { sourceLanguage?: string; signal?: AbortSignal } = {}
+  ): Promise<string> {
+    const body = { text, sourceLanguage, targetLanguage };
+    return (await json<{ translated: string }>("POST", "/translate", body, signal)).translated;
+  },
+
+  sessions: async (userId: string) =>
+    (await json<{ sessions: StitchSessionListItem[] }>("GET", sessionPath(userId))).sessions,
+
+  session: async (userId: string, sessionId: string) =>
+    (await json<{ session: StitchSession }>("GET", sessionPath(userId, sessionId))).session,
+
+  saveSession: async (userId: string, sessionId: string, data: StitchSessionData) =>
+    void (await request("POST", sessionPath(userId, sessionId), data)),
+
+  deleteSession: async (userId: string, sessionId: string) =>
+    void (await request("DELETE", sessionPath(userId, sessionId))),
+};
+
+export type StitchAPI = typeof stitchAPI;

@@ -15,7 +15,7 @@ const PDFViewer: React.FC<PDFViewerProps> = ({ url, fileName }) => {
     const [error, setError] = useState<string | null>(null);
     const [useIframe, setUseIframe] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
-    const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
         timeoutRef.current = setTimeout(() => setIsLoading(false), 3000);

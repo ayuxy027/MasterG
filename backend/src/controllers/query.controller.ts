@@ -1,9 +1,10 @@
-import { Request, Response } from 'express';
+import { Request, Response, publicMessage } from "../http";
 import { chatService } from '../services/chat.service';
 import { syncRAGPipelineService } from '../services/syncRAGPipeline.service';
 import { ollamaChatService } from '../services/ollamaChat.service';
 import { ollamaEmbeddingService } from '../services/ollamaEmbedding.service';
 import { vectorDBService } from '../services/vectordb.service';
+import { RAG_CONSTANTS } from '../config/ragConstants';
 import { QueryRequest } from '../types';
 
 export class QueryController {
@@ -13,7 +14,8 @@ export class QueryController {
         query,
         userId = 'default-user',
         sessionId = 'default-session',
-        grade = '10'
+        grade = '10',
+        mentionedFileIds
       } = req.body as QueryRequest & { grade?: string };
 
       if (!query || typeof query !== 'string' || query.trim().length === 0) {
@@ -23,23 +25,31 @@ export class QueryController {
 
       const startTime = Date.now();
 
-      const chromaCollectionName = await chatService.getChromaCollectionName(userId, sessionId);
-      const chatHistory = await chatService.getMessages(userId, sessionId);
+      const collectionName = await chatService.getCollectionName(userId, sessionId);
+      const chatHistory = await chatService.getRecentMessages(
+        userId,
+        sessionId,
+        RAG_CONSTANTS.HISTORY_TURNS
+      );
 
-      await chatService.addMessage(userId, sessionId, { role: 'user', content: query });
+      chatService.addMessage(userId, sessionId, { role: 'user', content: query });
 
       const result = await syncRAGPipelineService.process(
         query,
         chatHistory,
-        chromaCollectionName,
-        grade
+        collectionName,
+        grade,
+        { fileIds: mentionedFileIds, signal: req.signal }
       );
 
-      await chatService.addMessage(userId, sessionId, {
-        role: 'assistant',
-        content: result.answer,
-        sources: result.sources,
-      });
+      // Saving into a chat deleted meanwhile would bring it back.
+      if (chatService.hasSession(userId, sessionId)) {
+        chatService.addMessage(userId, sessionId, {
+          role: 'assistant',
+          content: result.answer,
+          sources: result.sources,
+        });
+      }
 
       const responseTime = Date.now() - startTime;
 
@@ -55,8 +65,12 @@ export class QueryController {
       });
 
     } catch (error: any) {
+      if (req.signal.aborted) {
+        res.end();
+        return;
+      }
       console.error('Query error:', error);
-      res.status(500).json({ success: false, error: error.message || 'Query failed' });
+      res.status(500).json({ success: false, error: publicMessage(error, 'Query failed') });
     }
   }
 
@@ -66,7 +80,8 @@ export class QueryController {
         query,
         userId = 'default-user',
         sessionId = 'default-session',
-        grade = '10'
+        grade = '10',
+        mentionedFileIds
       } = req.body as QueryRequest & { grade?: string };
 
       if (!query || typeof query !== 'string' || query.trim().length === 0) {
@@ -79,31 +94,45 @@ export class QueryController {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
 
-      const chromaCollectionName = await chatService.getChromaCollectionName(userId, sessionId);
-      const chatHistory = await chatService.getMessages(userId, sessionId);
+      const collectionName = await chatService.getCollectionName(userId, sessionId);
+      const chatHistory = await chatService.getRecentMessages(
+        userId,
+        sessionId,
+        RAG_CONSTANTS.HISTORY_TURNS
+      );
 
-      await chatService.addMessage(userId, sessionId, { role: 'user', content: query });
+      chatService.addMessage(userId, sessionId, { role: 'user', content: query });
 
       res.write(`data: ${JSON.stringify({ type: 'layer', layer: 'processing' })}\n\n`);
 
       const result = await syncRAGPipelineService.process(
         query,
         chatHistory,
-        chromaCollectionName,
-        grade
+        collectionName,
+        grade,
+        { fileIds: mentionedFileIds, signal: req.signal }
       );
 
       res.write(`data: ${JSON.stringify({ type: 'layer', layer: result.metadata.layer })}\n\n`);
+
+      // Saved first, so the history is complete when the client sees "done".
+      if (chatService.hasSession(userId, sessionId)) {
+        chatService.addMessage(userId, sessionId, {
+          role: 'assistant',
+          content: result.answer,
+          sources: result.sources,
+        });
+      }
 
       if (result.thinking) {
         res.write(`data: ${JSON.stringify({ type: 'thinking', thinking: result.thinking })}\n\n`);
       }
 
+      // The chunks join back to exactly the stored answer, which translation relies on.
       const words = result.answer.split(' ');
       for (let i = 0; i < words.length; i += 3) {
-        const chunk = words.slice(i, i + 3).join(' ') + ' ';
-        res.write(`data: ${JSON.stringify({ type: 'text', content: chunk })}\n\n`);
-        await new Promise(r => setTimeout(r, 20));
+        const chunk = words.slice(i, i + 3).join(' ') + (i + 3 < words.length ? ' ' : '');
+        if (!res.write(`data: ${JSON.stringify({ type: 'text', content: chunk })}\n\n`)) return;
       }
 
       for (const source of result.sources) {
@@ -111,65 +140,26 @@ export class QueryController {
       }
 
       res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
-
-      await chatService.addMessage(userId, sessionId, {
-        role: 'assistant',
-        content: result.answer,
-        sources: result.sources,
-      });
-
       res.end();
 
     } catch (error: any) {
+      if (req.signal.aborted) {
+        res.end();
+        return;
+      }
       console.error('Streaming error:', error);
-      res.write(`data: ${JSON.stringify({ type: 'error', error: error.message || 'Streaming failed' })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'error', error: publicMessage(error, 'Streaming failed') })}\n\n`);
       res.end();
-    }
-  }
-
-  async clearHistory(req: Request, res: Response): Promise<void> {
-    try {
-      const { userId = 'default-user', sessionId } = req.body;
-      if (!sessionId) {
-        res.status(400).json({ success: false, error: 'sessionId is required' });
-        return;
-      }
-      await chatService.clearHistory(userId, sessionId);
-      res.json({ success: true, message: 'Chat history cleared' });
-    } catch (error: any) {
-      res.status(500).json({ success: false, error: error.message });
-    }
-  }
-
-  async getSessions(req: Request, res: Response): Promise<void> {
-    try {
-      const userId = req.query.userId as string || 'default-user';
-      const sessions = await chatService.getUserSessions(userId);
-      res.json({ success: true, sessions });
-    } catch (error: any) {
-      res.status(500).json({ success: false, error: error.message });
-    }
-  }
-
-  async getMessages(req: Request, res: Response): Promise<void> {
-    try {
-      const { userId = 'default-user', sessionId } = req.query;
-      if (!sessionId || typeof sessionId !== 'string') {
-        res.status(400).json({ success: false, error: 'sessionId is required' });
-        return;
-      }
-      const messages = await chatService.getMessages(userId as string, sessionId);
-      res.json({ success: true, messages });
-    } catch (error: any) {
-      res.status(500).json({ success: false, error: error.message });
     }
   }
 
   async health(req: Request, res: Response): Promise<void> {
     try {
-      const stats = await vectorDBService.getStats();
-      const ollamaChat = await ollamaChatService.checkConnection();
-      const ollamaEmbed = await ollamaEmbeddingService.checkConnection();
+      const stats = vectorDBService.getStats();
+      const [ollamaChat, ollamaEmbed] = await Promise.all([
+        ollamaChatService.checkConnection(),
+        ollamaEmbeddingService.checkConnection(),
+      ]);
 
       res.json({
         success: true,

@@ -36,10 +36,28 @@ const LMRPage: React.FC = () => {
 
   const [error, setError] = useState<string>("");
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
+  // Switching document makes every request still in flight stale.
+  const startDocument = () => {
+    const ids = loadRequestIdRef.current;
+    for (const key of Object.keys(ids)) ids[key] += 1;
+    translateRequestIdRef.current += 1;
+    pendingRef.current = {};
+    setLoadingSummary(false);
+    setLoadingQuestions(false);
+    setLoadingQuiz(false);
+    setLoadingNotes(false);
+    setIsTranslating(false);
+    return ++documentRequestIdRef.current;
+  };
+  const documentRequestIdRef = useRef(0);
+  // The language each part is being made in, so a second click does not ask again.
+  const pendingRef = useRef<Record<string, string | undefined>>({});
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    const documentRequestId = startDocument();
     try {
       setError("");
       setUploadedFile(file);
@@ -51,13 +69,13 @@ const LMRPage: React.FC = () => {
       setRecallNotes([]);
       setFileId("");
       setContentLanguage({ summary: null, questions: null, quiz: null, notes: null });
-      setCurrentDisplayLanguage("en");
 
       const response = await LMRApi.uploadDocument(
         file,
         "lmr-user",
         "lmr-session"
       );
+      if (documentRequestId !== documentRequestIdRef.current) return;
       setFileId(response.fileId);
 
       setIsProcessing(false);
@@ -66,6 +84,7 @@ const LMRPage: React.FC = () => {
 
       const requestId = ++loadRequestIdRef.current.summary;
       setLoadingSummary(true);
+      pendingRef.current.summary = selectedLanguage;
       try {
         const summaryData = await LMRApi.generateSummary(
           response.fileId,
@@ -82,10 +101,17 @@ const LMRPage: React.FC = () => {
           "Document uploaded but failed to generate summary. Please try again."
         );
       } finally {
-        if (requestId === loadRequestIdRef.current.summary) setLoadingSummary(false);
+        if (requestId === loadRequestIdRef.current.summary) {
+          pendingRef.current.summary = undefined;
+          setLoadingSummary(false);
+        }
       }
     } catch (err) {
+      if (documentRequestId !== documentRequestIdRef.current) return;
+      // Nothing was stored, so the same or another file can be picked again.
       setIsProcessing(false);
+      setUploadedFile(null);
+      e.target.value = "";
       setError(
         err instanceof Error ? err.message : "Failed to upload document"
       );
@@ -107,23 +133,28 @@ const LMRPage: React.FC = () => {
     notes: 0,
   });
 
+  const [isTranslating, setIsTranslating] = useState(false);
+  const translateRequestIdRef = useRef(0);
+
   const loadContent = async (
     type: "summary" | "questions" | "quiz" | "notes"
   ) => {
     if (!fileId) return;
-    const requestId = ++loadRequestIdRef.current[type];
-    const requestFileId = fileId;
     const requestLanguage = selectedLanguage;
+    // Already on its way, or about to be replaced by its translation.
+    if (pendingRef.current[type] === requestLanguage) return;
+    if (isTranslating && contentLanguage[type]) return;
+    const requestId = ++loadRequestIdRef.current[type];
 
     const setLoading = (v: boolean) => {
+      pendingRef.current[type] = v ? requestLanguage : undefined;
       if (type === "summary") setLoadingSummary(v);
       else if (type === "questions") setLoadingQuestions(v);
       else if (type === "quiz") setLoadingQuiz(v);
       else setLoadingNotes(v);
     };
 
-    const isStale = () =>
-      requestId !== loadRequestIdRef.current[type] || requestFileId !== fileId;
+    const isStale = () => requestId !== loadRequestIdRef.current[type];
 
     try {
       setError("");
@@ -133,7 +164,7 @@ const LMRPage: React.FC = () => {
           if (!summary || contentLanguage.summary !== requestLanguage) {
             setLoading(true);
             const summaryData = await LMRApi.generateSummary(
-              requestFileId,
+              fileId,
               requestLanguage,
               selectedTone
             );
@@ -147,7 +178,7 @@ const LMRPage: React.FC = () => {
           if (questions.length === 0 || contentLanguage.questions !== requestLanguage) {
             setLoading(true);
             const questionsData = await LMRApi.generateQuestions(
-              requestFileId,
+              fileId,
               requestLanguage,
               10
             );
@@ -161,7 +192,7 @@ const LMRPage: React.FC = () => {
           if (quiz.length === 0 || contentLanguage.quiz !== requestLanguage) {
             setLoading(true);
             const quizData = await LMRApi.generateQuiz(
-              requestFileId,
+              fileId,
               requestLanguage,
               10
             );
@@ -175,7 +206,7 @@ const LMRPage: React.FC = () => {
           if (recallNotes.length === 0 || contentLanguage.notes !== requestLanguage) {
             setLoading(true);
             const notesData = await LMRApi.generateRecallNotes(
-              requestFileId,
+              fileId,
               requestLanguage
             );
             if (isStale()) return;
@@ -207,6 +238,8 @@ const LMRPage: React.FC = () => {
   };
 
   const handleSelectHistory = async (fId: string, fName: string) => {
+    startDocument();
+    setIsProcessing(false);
     setFileId(fId);
     setUploadedFile(new File([], fName));
     setSummary(null);
@@ -214,12 +247,12 @@ const LMRPage: React.FC = () => {
     setQuiz([]);
     setRecallNotes([]);
     setContentLanguage({ summary: null, questions: null, quiz: null, notes: null });
-    setCurrentDisplayLanguage("en");
     setActiveView("summary");
 
     const requestId = ++loadRequestIdRef.current.summary;
     try {
       setLoadingSummary(true);
+      pendingRef.current.summary = selectedLanguage;
       const summaryData = await LMRApi.generateSummary(
         fId,
         selectedLanguage,
@@ -231,67 +264,49 @@ const LMRPage: React.FC = () => {
     } catch (err) {
       if (requestId !== loadRequestIdRef.current.summary) return;
       console.error("Failed to load summary:", err);
+      setError(err instanceof Error ? err.message : "Failed to load summary");
     } finally {
-      if (requestId === loadRequestIdRef.current.summary) setLoadingSummary(false);
+      if (requestId === loadRequestIdRef.current.summary) {
+        pendingRef.current.summary = undefined;
+        setLoadingSummary(false);
+      }
     }
   };
-  // Translation state
-  const [isTranslating, setIsTranslating] = useState(false);
-  const [currentDisplayLanguage, setCurrentDisplayLanguage] = useState("en");
-  const translateRequestIdRef = useRef(0);
+  const currentDisplayLanguage = contentLanguage[activeView];
 
   const handleTranslate = async () => {
-    if (!fileId || selectedLanguage === currentDisplayLanguage) return;
-
-    const hasAnyContent =
-      summary ||
-      questions.length > 0 ||
-      quiz.length > 0 ||
-      recallNotes.length > 0;
-    if (!hasAnyContent) {
-      setError("Generate content first before translating");
+    if (!fileId || !currentDisplayLanguage || selectedLanguage === currentDisplayLanguage) return;
+    // The translator reads English. Anything else is made again in the chosen language.
+    if (currentDisplayLanguage !== "en" || selectedLanguage === "en") {
+      await loadContent(activeView);
       return;
     }
 
     const requestId = ++translateRequestIdRef.current;
     const targetLanguage = selectedLanguage;
+    const english = {
+      summary: contentLanguage.summary === "en" ? (summary ?? undefined) : undefined,
+      questions: contentLanguage.questions === "en" && questions.length > 0 ? questions : undefined,
+      quiz: contentLanguage.quiz === "en" && quiz.length > 0 ? quiz : undefined,
+      recallNotes: contentLanguage.notes === "en" && recallNotes.length > 0 ? recallNotes : undefined,
+    };
 
     try {
       setIsTranslating(true);
       setError("");
+      const translated = await LMRApi.translateContent(english, targetLanguage);
+      if (requestId !== translateRequestIdRef.current) return;
 
-      if (targetLanguage === "en") {
-        setSummary(null);
-        setQuestions([]);
-        setQuiz([]);
-        setRecallNotes([]);
-        setLoadingSummary(true);
-        try {
-          const summaryData = await LMRApi.generateSummary(fileId, "en", selectedTone);
-          if (requestId !== translateRequestIdRef.current) return;
-          setSummary(summaryData);
-        } finally {
-          if (requestId === translateRequestIdRef.current) setLoadingSummary(false);
-        }
-      } else {
-        const translated = await LMRApi.translateContent(
-          {
-            summary: summary || undefined,
-            questions: questions.length > 0 ? questions : undefined,
-            quiz: quiz.length > 0 ? quiz : undefined,
-            recallNotes: recallNotes.length > 0 ? recallNotes : undefined,
-          },
-          targetLanguage
-        );
-        if (requestId !== translateRequestIdRef.current) return;
-
-        if (translated.summary) setSummary(translated.summary);
-        if (translated.questions) setQuestions(translated.questions);
-        if (translated.quiz) setQuiz(translated.quiz);
-        if (translated.recallNotes) setRecallNotes(translated.recallNotes);
-      }
-
-      setCurrentDisplayLanguage(targetLanguage);
+      if (translated.summary) setSummary(translated.summary);
+      if (translated.questions) setQuestions(translated.questions);
+      if (translated.quiz) setQuiz(translated.quiz);
+      if (translated.recallNotes) setRecallNotes(translated.recallNotes);
+      setContentLanguage((prev) => ({
+        summary: translated.summary ? targetLanguage : prev.summary,
+        questions: translated.questions ? targetLanguage : prev.questions,
+        quiz: translated.quiz ? targetLanguage : prev.quiz,
+        notes: translated.recallNotes ? targetLanguage : prev.notes,
+      }));
     } catch (err) {
       if (requestId !== translateRequestIdRef.current) return;
       setError(err instanceof Error ? err.message : "Translation failed");
@@ -421,7 +436,7 @@ const LMRPage: React.FC = () => {
     },
   ];
 
-  const hasContent = uploadedFile && !isProcessing;
+  const hasContent = uploadedFile !== null && !isProcessing;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-orange-50 via-white to-orange-50/30">
@@ -490,6 +505,7 @@ const LMRPage: React.FC = () => {
                 onSelectFile={handleSelectHistory}
                 onDeleteFile={(deletedFileId) => {
                   if (deletedFileId === fileId) {
+                    startDocument(); // late results must not come back
                     setFileId("");
                     setUploadedFile(null);
                     setSummary(null);
@@ -497,7 +513,6 @@ const LMRPage: React.FC = () => {
                     setQuiz([]);
                     setRecallNotes([]);
                     setContentLanguage({ summary: null, questions: null, quiz: null, notes: null });
-                    setCurrentDisplayLanguage("en");
                   }
                 }}
               />
@@ -635,7 +650,7 @@ const LMRPage: React.FC = () => {
                   className="w-full"
                 />
                 {/* Translate Button - shows when content exists and language differs */}
-                {hasContent && selectedLanguage !== currentDisplayLanguage && (
+                {hasContent && currentDisplayLanguage && selectedLanguage !== currentDisplayLanguage && (
                   <button
                     onClick={handleTranslate}
                     disabled={isTranslating}
@@ -685,7 +700,7 @@ const LMRPage: React.FC = () => {
                     )}
                   </button>
                 )}
-                {currentDisplayLanguage !== "en" && (
+                {currentDisplayLanguage && currentDisplayLanguage !== "en" && (
                   <p className="text-xs text-green-600 mt-1">
                     Currently showing:{" "}
                     {

@@ -1,8 +1,8 @@
-import { Router } from 'express';
+import { Router } from "../http";
 import { browseController } from '../controllers/browse.controller';
 import { asyncHandler } from '../middleware/error.middleware';
 
-const router = Router();
+const router = new Router();
 
 /**
  * GET /api/browse
@@ -34,7 +34,7 @@ router.get(
 /**
  * DELETE /api/browse/files/:fileId
  * Delete a file and all associated data
- * Cleans up: ChromaDB embeddings, MongoDB documents, physical files
+ * Cleans up: vectors, document rows, stored file and preview
  */
 router.delete(
   '/files/:fileId',

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import type { FileListItem, MentionedFile } from "../../types/chat";
+import { findMentions } from "../../utils/mentions";
 
 interface MentionInputProps {
     value: string;
@@ -12,9 +13,6 @@ interface MentionInputProps {
     onKeyPress?: (e: React.KeyboardEvent) => void;
     className?: string;
 }
-
-// Regex to match @filename patterns (with extension)
-const MENTION_REGEX = /@([^\s@]+\.[a-zA-Z0-9]+)/g;
 
 /**
  * MentionInput - Textarea with @ file mention support and colored mentions
@@ -48,12 +46,14 @@ const MentionInput: React.FC<MentionInputProps> = ({
     // Using a ref to track previous mentions to avoid unnecessary updates
     const prevMentionsRef = useRef<string>('');
 
-    useEffect(() => {
-        const matches = [...value.matchAll(MENTION_REGEX)];
-        const mentionedFileNames = matches.map(m => m[1]);
+    const mentions = useMemo(
+        () => findMentions(value, availableFiles.map(f => f.fileName)),
+        [value, availableFiles]
+    );
 
+    useEffect(() => {
         const newMentions: MentionedFile[] = [];
-        mentionedFileNames.forEach(fileName => {
+        mentions.forEach(({ fileName }) => {
             const file = availableFiles.find(f => f.fileName === fileName);
             if (file && !newMentions.find(m => m.fileId === file.fileId)) {
                 newMentions.push({ fileId: file.fileId, fileName: file.fileName });
@@ -65,7 +65,7 @@ const MentionInput: React.FC<MentionInputProps> = ({
             prevMentionsRef.current = newIds;
             onMentionsChange(newMentions);
         }
-    }, [value, availableFiles, onMentionsChange]);
+    }, [mentions, availableFiles, onMentionsChange]);
 
     // Sync scroll between textarea and highlight div
     const syncScroll = () => {
@@ -165,11 +165,7 @@ const MentionInput: React.FC<MentionInputProps> = ({
         return () => document.removeEventListener("mousedown", handleClickOutside);
     }, []);
 
-    // Check if value contains any mentions - memoized
-    const hasMentions = useMemo(() => {
-        const regex = new RegExp(MENTION_REGEX.source, 'g');
-        return regex.test(value);
-    }, [value]);
+    const hasMentions = mentions.length > 0;
 
     // Render text with highlighted mentions - memoized to prevent re-renders
     const highlightedContent = useMemo(() => {
@@ -177,14 +173,10 @@ const MentionInput: React.FC<MentionInputProps> = ({
 
         const parts: React.ReactNode[] = [];
         let lastIndex = 0;
-        let match;
-        const regex = new RegExp(MENTION_REGEX.source, 'g');
-
-        while ((match = regex.exec(value)) !== null) {
-            const matchStart = match.index;
-            const matchEnd = matchStart + match[0].length;
-            const fileName = match[1];
-            const isValidFile = availableFiles.some(f => f.fileName === fileName);
+        for (const mention of mentions) {
+            const matchStart = mention.index;
+            const matchEnd = matchStart + mention.text.length;
+            const isValidFile = mention.fileName !== undefined;
 
             // Text before match
             if (matchStart > lastIndex) {
@@ -201,7 +193,7 @@ const MentionInput: React.FC<MentionInputProps> = ({
                     key={`m-${matchStart}`}
                     className={isValidFile ? "text-orange-600 font-medium" : "text-gray-500"}
                 >
-                    {match[0]}
+                    {mention.text}
                 </span>
             );
 
@@ -218,7 +210,7 @@ const MentionInput: React.FC<MentionInputProps> = ({
         }
 
         return parts;
-    }, [value, hasMentions, availableFiles]);
+    }, [value, hasMentions, mentions]);
 
     // Build placeholder with @ hint
     const getPlaceholder = () => {

@@ -1,7 +1,7 @@
-import { Router } from "express";
+import { Router } from "../http";
 import { chatController } from "../controllers/chat.controller";
 
-const router = Router();
+const router = new Router();
 
 // Get all chat sessions for a user
 router.get("/", chatController.getChatSessions.bind(chatController));

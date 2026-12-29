@@ -1,315 +1,66 @@
-# 🏗️ Chat Feature Architecture
-
-## System Architecture Diagram
+# Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         FRONTEND (React + Vite)                  │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                   │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │  AIChatPage.tsx (Main Container)                           │ │
-│  │  • Session state management                                │ │
-│  │  • Tab switching (Chat ↔ Resources)                        │ │
-│  │  • User ID from localStorage                               │ │
-│  └────────────────────────────────────────────────────────────┘ │
-│            │                      │                              │
-│            ▼                      ▼                              │
-│  ┌─────────────────┐   ┌──────────────────────────┐            │
-│  │ SessionSidebar  │   │   Active Tab Content     │            │
-│  │ • Session list  │   │                          │            │
-│  │ • Create/Delete │   │  ┌────────────────────┐  │            │
-│  │ • Selection     │   │  │  ChatInterface     │  │            │
-│  └─────────────────┘   │  │  • Message display │  │            │
-│                         │  │  • File upload     │  │            │
-│                         │  │  • Query input     │  │            │
-│                         │  └────────────────────┘  │            │
-│                         │          OR               │            │
-│                         │  ┌────────────────────┐  │            │
-│                         │  │  ResourcesPanel    │  │            │
-│                         │  │  • Document list   │  │            │
-│                         │  │  • File metadata   │  │            │
-│                         │  └────────────────────┘  │            │
-│                         └──────────────────────────┘            │
-│                                     │                            │
-│                                     ▼                            │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │  chatApi.ts (API Client Service)                           │ │
-│  │  • sendQuery(userId, sessionId, query)                     │ │
-│  │  • uploadFile(userId, sessionId, file, onProgress)         │ │
-│  │  • getAllSessions(userId)                                  │ │
-│  │  • getSessionDetails(userId, sessionId)                    │ │
-│  │  • deleteSession(userId, sessionId)                        │ │
-│  │  • getSessionDocuments(userId, sessionId)                  │ │
-│  └────────────────────────────────────────────────────────────┘ │
-│                                     │                            │
-└─────────────────────────────────────┼────────────────────────────┘
-                                      │ HTTP/HTTPS
-                                      │ VITE_API_URL
-                                      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    BACKEND (Node.js + Express)                   │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                   │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │  API Routes                                                 │ │
-│  │  • POST   /api/query                                        │ │
-│  │  • POST   /api/upload                                       │ │
-│  │  • GET    /api/chat/sessions/:userId                        │ │
-│  │  • GET    /api/chat/sessions/:userId/:sessionId             │ │
-│  │  • DELETE /api/chat/sessions/:userId/:sessionId             │ │
-│  │  • GET    /api/browse/session/:sessionId                    │ │
-│  └────────────────────────────────────────────────────────────┘ │
-│                        │                │                        │
-│                        ▼                ▼                        │
-│  ┌───────────────────────┐   ┌──────────────────────┐          │
-│  │  chat.controller.ts   │   │  upload.controller.ts│          │
-│  │  • Handle queries     │   │  • Handle file upload│          │
-│  │  • Session mgmt       │   │  • Process PDF/image │          │
-│  └───────────────────────┘   └──────────────────────┘          │
-│                        │                │                        │
-│                        ▼                ▼                        │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │  Services Layer                                             │ │
-│  │                                                              │ │
-│  │  ┌──────────────────┐  ┌──────────────────┐               │ │
-│  │  │ queryRouter      │  │ document.service │               │ │
-│  │  │ • 3-Layer routing│  │ • Page-wise store│               │ │
-│  │  │ • Layer selection│  │ • MongoDB ops    │               │ │
-│  │  └──────────────────┘  └──────────────────┘               │ │
-│  │           │                       │                         │ │
-│  │           ▼                       ▼                         │ │
-│  │  ┌──────────────────┐  ┌──────────────────┐               │ │
-│  │  │ groq.service     │  │ pdf.service      │               │ │
-│  │  │ • Llama Scout    │  │ • Extract text   │               │ │
-│  │  │ • Fast responses │  │ • Page-wise      │               │ │
-│  │  └──────────────────┘  └──────────────────┘               │ │
-│  │           │                       │                         │ │
-│  │           ▼                       ▼                         │ │
-│  │  ┌──────────────────┐  ┌──────────────────┐               │ │
-│  │  │ gemini.service   │  │ ocr.service      │               │ │
-│  │  │ • Flash 2.0      │  │ • Tesseract.js   │               │ │
-│  │  │ • Deep analysis  │  │ • Image extract  │               │ │
-│  │  └──────────────────┘  └──────────────────┘               │ │
-│  │                                 │                           │ │
-│  │                                 ▼                           │ │
-│  │  ┌──────────────────┐  ┌──────────────────┐               │ │
-│  │  │ embedding.service│  │ chunking.service │               │ │
-│  │  │ • Google Embed   │  │ • Page-wise chunk│               │ │
-│  │  │ • 384-dim vectors│  │ • Metadata attach│               │ │
-│  │  └──────────────────┘  └──────────────────┘               │ │
-│  │           │                                                 │ │
-│  │           ▼                                                 │ │
-│  │  ┌──────────────────┐                                      │ │
-│  │  │ vectordb.service │                                      │ │
-│  │  │ • ChromaDB ops   │                                      │ │
-│  │  │ • Collection mgmt│                                      │ │
-│  │  └──────────────────┘                                      │ │
-│  └────────────────────────────────────────────────────────────┘ │
-│                                     │                            │
-│                                     ▼                            │
-│  ┌────────────────────────────────────────────────────────────┐ │
-│  │  Data Storage                                               │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐    │ │
-│  │  │   MongoDB    │  │  ChromaDB    │  │  Gemini API  │    │ │
-│  │  │  • Sessions  │  │  • Embeddings│  │  • AI Models │    │ │
-│  │  │  • Messages  │  │  • Vectors   │  │  • Groq API  │    │ │
-│  │  │  • Documents │  │  • Metadata  │  │              │    │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘    │ │
-│  └────────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────────┘
+Browser (React 19, Vite)
+   │  JSON, and NDJSON/SSE for anything that streams
+   ▼
+Backend (Bun: HTTP server, SQLite, test runner)          backend/src
+   ├─ SQLite file: chats, documents, sessions, vectors    data/masterg.db
+   ├─ Ollama: DeepSeek-R1 1.5B, EmbeddingGemma            http://localhost:11434
+   ├─ NLLB-200 600M: Python process, CTranslate2 int8     backend/proxy
+   ├─ Groq, optional: large, fast cloud models for writing lessons (GROQ_API_KEY)
+   └─ Cloud GPU, optional, used without a Groq key: the same chat and translation  gpu/
+      models on Modal, started on demand
 ```
 
-## Data Flow
+## Backend
 
-### 📤 File Upload Flow
+| Folder | What it holds |
+| --- | --- |
+| `http/` | Router, uploads and streaming on top of `Bun.serve`, and the HTTP client |
+| `db/` | The SQLite connection and schema |
+| `routes/`, `controllers/` | One file per feature |
+| `services/` | Models, storage and the logic of each feature |
+| `utils/` | DOCX/PPTX reader, Markdown splitter, token counter |
+
+The only runtime packages are `unpdf` (PDF text) and `tesseract.js` (OCR).
+
+### Upload
+
+1. `upload.controller` stores the file and `textExtractor.service` reads its text, with OCR for scans.
+2. `chunking.service` splits it into chunks of at most 400 tokens and detects the language.
+3. `ollamaEmbedding.service` turns the chunks into vectors.
+4. Document, chunks and vectors are written in one transaction. A failed upload leaves nothing behind.
+
+### Question
+
+1. `ollamaChat.service` decides whether the question needs the documents.
+2. If so, `vectordb.service` finds the nearest chunks in the session's own collection and `reranker.service` orders them.
+3. `syncRAGPipeline.service` builds a prompt that fits the context and asks the model.
+4. The answer is stored with its sources.
+
+### Stitch (lessons)
+
+1. `/warm` loads the models when the page opens. In cloud mode this starts the GPU; Groq needs no start.
+2. `/generate` and `/refine` stream the lesson.
+3. `/translate` splits the Markdown into sentences, keeps formulas, code and table structure as they are, and streams the document as it fills in. Sentences are cached, so after an edit only the changed ones are translated again.
+4. All places share the prompts. Translation is always NLLB-200, never Groq: on this computer, or on the cloud GPU if one is set up. If the GPU fails, this computer finishes.
+
+### Rules that keep it fast
+
+- Closing the page aborts the request, and the abort reaches the model. Nothing runs for a client that left.
+- Every request to the chat model uses the same context size (`OLLAMA_NUM_CTX`). Ollama reloads the model when it changes.
+- NLLB starts on the first translation, serves one request at a time and restarts with a growing delay if it crashes.
+
+## Frontend
+
+- Pages are loaded per route. KaTeX, the Markdown renderer and the DOCX preview load when they are needed.
+- `components/Stitch/stitchStore.ts` holds the Stitch state outside React, so a streamed token re-renders only the lesson.
+- `services/` has one API client per feature.
+
+## Checks
+
+```bash
+cd backend && bun run typecheck && bun test
+cd frontend && bun run typecheck && bun run lint && bun test && bun run build
 ```
-1. User selects file(s)
-   ↓
-2. ChatInterface → chatApi.uploadFile()
-   ↓
-3. POST /api/upload with FormData + progress tracking
-   ↓
-4. upload.controller → pdf.service.extractText()
-   ↓
-5. Page-wise extraction (OCR fallback if needed)
-   ↓
-6. chunking.service → One chunk per page
-   ↓
-7. embedding.service → Generate 384-dim vectors (batch 30)
-   ↓
-8. vectordb.service → Store in ChromaDB collection
-   ↓
-9. document.service → Save to MongoDB
-   ↓
-10. Response: { success, fileId, pagesProcessed, language }
-    ↓
-11. ChatInterface updates UI with success message
-```
-
-### 💬 Query Flow
-```
-1. User types message
-   ↓
-2. ChatInterface → chatApi.sendQuery()
-   ↓
-3. POST /api/query with { userId, sessionId, query }
-   ↓
-4. chat.controller → queryRouter.service
-   ↓
-5. 3-Layer Routing Decision:
-   ├─ Layer 1 (Groq Fast): Greetings, simple chat
-   │  └─ groq.service → Llama Scout → Quick response
-   │
-   ├─ Layer 2 (RAG): Document-specific queries
-   │  ├─ embedding.service → Query embedding
-   │  ├─ vectordb.service → Semantic search
-   │  └─ If no relevant chunks → Fall to Layer 3
-   │
-   └─ Layer 3 (Gemini Deep): Complex analysis
-      ├─ document.service → Get full document(s)
-      ├─ gemini.service → Full context analysis
-      └─ Return with page citations
-   ↓
-6. Save to chat history (MongoDB)
-   ↓
-7. Response: { answer, sources, metadata }
-   ↓
-8. ChatInterface displays:
-   - Markdown-rendered answer
-   - Source citations (PDF + page numbers)
-   - AI metadata (layer, time, reasoning)
-```
-
-### 📚 Session Management Flow
-```
-1. Page load → getUserId() from localStorage
-   ↓
-2. AIChatPage → chatApi.getAllSessions()
-   ↓
-3. GET /api/chat/sessions/:userId
-   ↓
-4. MongoDB query → Return session list
-   ↓
-5. Display in SessionSidebar
-   ↓
-6. User selects session → chatApi.getSessionDetails()
-   ↓
-7. GET /api/chat/sessions/:userId/:sessionId
-   ↓
-8. Load messages into ChatInterface
-   ↓
-9. User can delete → chatApi.deleteSession()
-   ↓
-10. DELETE /api/chat/sessions/:userId/:sessionId
-    ↓
-11. Update session list
-```
-
-## Component Communication
-
-```
-AIChatPage (Parent)
-│
-├─ State Management
-│  ├─ userId (from localStorage)
-│  ├─ currentSessionId
-│  ├─ sessions (array)
-│  ├─ messages (array)
-│  └─ activeTab ('chat' | 'resources')
-│
-├─ Child: SessionSidebar
-│  ├─ Props: sessions, currentSessionId
-│  ├─ Callbacks: onSessionSelect, onNewSession, onDeleteSession
-│  └─ Renders: Session list UI
-│
-├─ Child: ChatInterface (if activeTab === 'chat')
-│  ├─ Props: userId, sessionId, messages, currentMode
-│  ├─ Callbacks: setMessages, onSessionUpdate
-│  ├─ Features:
-│  │  ├─ Message display
-│  │  ├─ File upload
-│  │  ├─ Query input
-│  │  └─ Source citations
-│  └─ Calls: chatApi.sendQuery(), chatApi.uploadFile()
-│
-└─ Child: ResourcesPanel (if activeTab === 'resources')
-   ├─ Props: userId, sessionId
-   ├─ Features:
-   │  ├─ Document grid
-   │  ├─ File metadata
-   │  └─ Actions (View/Delete)
-   └─ Calls: chatApi.getSessionDocuments()
-```
-
-## TypeScript Type Flow
-
-```typescript
-// Frontend Types (chat.ts)
-MessageUI {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  timestamp: Date
-  sources?: SourceCitation[]
-  metadata?: QueryMetadata
-}
-
-// API Response Types
-QueryResponse {
-  success: boolean
-  answer: string
-  sources: SourceCitation[]
-  metadata: QueryMetadata
-}
-
-UploadResponse {
-  success: boolean
-  fileId: string
-  fileName: string
-  pagesProcessed: number
-  language: string
-}
-
-SessionListItem {
-  sessionId: string
-  messageCount: number
-  lastMessage: string
-  updatedAt: Date
-}
-```
-
-## Key Design Decisions
-
-### 1. **Session Isolation**
-- Each session has unique ChromaDB collection
-- Prevents cross-contamination
-- Clean context per conversation
-
-### 2. **Progressive Enhancement**
-- Works without MongoDB (graceful degradation)
-- Empty states guide users
-- Error messages actionable
-
-### 3. **Real-time Feedback**
-- Upload progress bars
-- Loading animations
-- Optimistic UI updates
-
-### 4. **Type Safety**
-- Full TypeScript coverage
-- Interfaces match backend
-- Compile-time error catching
-
-### 5. **Separation of Concerns**
-- API layer (chatApi.ts) isolated
-- Components focus on UI
-- Services handle business logic
-
----
-
-This architecture enables:
-✅ Scalability (add more features easily)
-✅ Maintainability (clear separation)
-✅ Testability (isolated units)
-✅ Performance (optimized flows)

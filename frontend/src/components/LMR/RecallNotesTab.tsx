@@ -291,7 +291,6 @@ const RecallNotesTab: React.FC<RecallNotesTabProps> = ({
               <li>• Focus on the Quick Facts section for rapid recall</li>
               <li>• Use mnemonics to remember complex concepts</li>
               <li>• Test yourself using the Quiz section</li>
-              <li>• Download the PDF for offline revision on the go</li>
             </ul>
           </div>
         </div>

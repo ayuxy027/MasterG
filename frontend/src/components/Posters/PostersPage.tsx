@@ -97,7 +97,8 @@ const PostersPage: React.FC = () => {
   const [generatedPosters, setGeneratedPosters] = useState<GeneratedPoster[]>(
     []
   );
-  const [storedPosters, setStoredPosters] = useState<StoredPoster[]>([]);
+  // Only needed to write localStorage, so a ref; trimmed to drop old images.
+  const storedPostersRef = useRef<StoredPoster[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [, setEnhancedPrompt] = useState<string>("");
 
@@ -105,7 +106,7 @@ const PostersPage: React.FC = () => {
   useEffect(() => {
     loadInitialData();
     const stored = loadPostersFromStorage();
-    setStoredPosters(stored);
+    storedPostersRef.current = trimToLastBatches(stored);
     if (stored.length > 0) {
       const latestBatchId = stored[stored.length - 1].batchId;
       const latestBatch = stored.filter(p => p.batchId === latestBatchId);
@@ -192,8 +193,11 @@ const PostersPage: React.FC = () => {
         createdAt: timestamp,
       }));
 
-      const updatedStoredPosters = [...storedPosters, ...newStoredPosters];
-      setStoredPosters(updatedStoredPosters);
+      const updatedStoredPosters = trimToLastBatches([
+        ...storedPostersRef.current,
+        ...newStoredPosters,
+      ]);
+      storedPostersRef.current = updatedStoredPosters;
       savePostersToStorage(updatedStoredPosters);
     } catch (err) {
       if (requestId !== generateRequestIdRef.current) return;

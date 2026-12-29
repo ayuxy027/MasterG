@@ -1,4 +1,4 @@
-import { Request, Response } from "express";
+import { publicMessage, Request, Response } from "../http";
 import { speechService } from "../services/speech.service";
 
 /**
@@ -15,42 +15,11 @@ export const transcribeAudio = async (req: Request, res: Response) => {
             });
         }
 
-        const audioFile = req.file;
-        console.log(`[Speech Controller] Received audio: ${audioFile.originalname}, size: ${audioFile.size}, type: ${audioFile.mimetype}`);
-
-        // Validate file type
-        const allowedTypes = [
-            "audio/webm",
-            "audio/wav",
-            "audio/mpeg",
-            "audio/mp3",
-            "audio/ogg",
-            "audio/mp4",
-            "audio/x-m4a",
-            "audio/wave",
-            "audio/x-wav",
-        ];
-
-        if (!allowedTypes.includes(audioFile.mimetype)) {
-            return res.status(400).json({
-                success: false,
-                error: `Unsupported audio format: ${audioFile.mimetype}. Supported: webm, wav, mp3, ogg, m4a`,
-            });
-        }
-
-        // Validate file size (max 25MB for Groq Whisper)
-        const maxSize = 25 * 1024 * 1024; // 25MB
-        if (audioFile.size > maxSize) {
-            return res.status(413).json({
-                success: false,
-                error: "Audio file too large. Maximum size is 25MB.",
-            });
-        }
-
-        // Transcribe the audio
+        // Type and size were already checked by the upload middleware.
         const result = await speechService.transcribeBuffer(
-            audioFile.buffer,
-            audioFile.mimetype
+            req.file.buffer,
+            req.file.mimetype,
+            req.signal
         );
 
         return res.json({
@@ -62,11 +31,11 @@ export const transcribeAudio = async (req: Request, res: Response) => {
             },
         });
     } catch (error: any) {
-        console.error("[Speech Controller] Transcription error:", error);
+        console.error("[Speech Controller] Transcription error:", error.message);
 
         return res.status(500).json({
             success: false,
-            error: error.message || "Failed to transcribe audio",
+            error: publicMessage(error, "Failed to transcribe audio"),
         });
     }
 };

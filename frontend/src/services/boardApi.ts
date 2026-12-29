@@ -1,4 +1,5 @@
 import { API_BASE_URL } from "../config/api";
+import { readSSE } from "../utils/sse";
 
 export interface CardData {
   id: string;
@@ -11,12 +12,6 @@ export type CardAction = "summarize" | "actionPoints" | "mindMap" | "flashcards"
 export interface OllamaStatus {
   connected: boolean;
   model?: string;
-}
-
-export interface GenerateResponse {
-  success: boolean;
-  cards?: CardData[];
-  message?: string;
 }
 
 export interface ActionResponse {
@@ -121,60 +116,33 @@ export async function generateCards(
       throw new Error(err.message || "Failed to generate cards");
     }
 
-    // Handle streaming response
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-
-    if (!reader) {
+    // Consume the event stream
+    if (!response.body) {
       throw new Error("No response body for streaming");
     }
 
-    let buffer = "";
     let accumulatedThinking = "";
     let cards: CardData[] = [];
     let latestPartialCards: CardData[] = [];
 
-    while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => undefined);
-        throw new DOMException("Aborted", "AbortError");
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6);
-        if (!data || data === "[DONE]") continue;
-
-        let parsed: { type?: string; content?: string; cards?: CardData[]; thinkingText?: string; error?: string };
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          continue;
+    await readSSE<{ type?: string; content?: string; cards?: CardData[]; thinkingText?: string; error?: string }>(response.body, (parsed) => {
+      if (parsed.type === "thinking") {
+        accumulatedThinking += parsed.content || "";
+        onThinkingUpdate?.(accumulatedThinking);
+      } else if (parsed.type === "card" && parsed.cards) {
+        latestPartialCards = parsed.cards;
+        onCardUpdate?.(latestPartialCards);
+      } else if (parsed.type === "complete") {
+        if (parsed.cards) {
+          cards = parsed.cards;
+          onCardUpdate?.(cards);
         }
-
-        if (parsed.type === "thinking") {
-          accumulatedThinking += parsed.content || "";
-          onThinkingUpdate?.(accumulatedThinking);
-        } else if (parsed.type === "card" && parsed.cards) {
-          latestPartialCards = parsed.cards;
-          onCardUpdate?.(latestPartialCards);
-        } else if (parsed.type === "complete") {
-          if (parsed.cards) {
-            cards = parsed.cards;
-            onCardUpdate?.(cards);
-          }
-          if (parsed.thinkingText) onThinkingUpdate?.(parsed.thinkingText);
-        } else if (parsed.type === "error") {
-          throw new Error(parsed.error || "Generation failed");
-        }
+        if (parsed.thinkingText) onThinkingUpdate?.(parsed.thinkingText);
+      } else if (parsed.type === "error") {
+        throw new Error(parsed.error || "Generation failed");
       }
-    }
+    });
+    signal?.throwIfAborted();
 
     if (cards.length === 0 && latestPartialCards.length > 0) {
       cards = latestPartialCards;
@@ -220,64 +188,37 @@ export async function performCardAction(
       throw new Error(err.message || "Failed to perform action");
     }
 
-    // Handle streaming response
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
-
-    if (!reader) {
+    // Consume the event stream
+    if (!response.body) {
       // Fallback to non-streaming
       return response.json();
     }
 
-    let buffer = "";
     let cards: CardData[] = [];
     let result = "";
     let partialCards: CardData[] = [];
     let partialResult = "";
     let accumulatedThinking = "";
 
-    while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => undefined);
-        throw new DOMException("Aborted", "AbortError");
+    await readSSE<{ type?: string; content?: string; cards?: CardData[]; thinkingText?: string; result?: string; error?: string }>(response.body, (parsed) => {
+      if (parsed.type === "thinking") {
+        accumulatedThinking += parsed.content || "";
+        onThinkingUpdate?.(accumulatedThinking);
+      } else if (parsed.type === "card" && parsed.cards) {
+        partialCards = parsed.cards;
+        onPartialUpdate?.({ type: "card", cards: partialCards });
+      } else if (parsed.type === "partial" && parsed.content) {
+        partialResult = parsed.content;
+        onPartialUpdate?.({ type: "partial", content: partialResult });
+      } else if (parsed.type === "complete") {
+        if (parsed.thinkingText) onThinkingUpdate?.(parsed.thinkingText);
+        if (parsed.cards) cards = parsed.cards;
+        if (parsed.result) result = parsed.result;
+      } else if (parsed.type === "error") {
+        throw new Error(parsed.error || "Action failed");
       }
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6);
-        if (!data || data === "[DONE]") continue;
-
-        let parsed: { type?: string; content?: string; cards?: CardData[]; thinkingText?: string; result?: string; error?: string };
-        try {
-          parsed = JSON.parse(data);
-        } catch {
-          continue;
-        }
-
-        if (parsed.type === "thinking") {
-          accumulatedThinking += parsed.content || "";
-          onThinkingUpdate?.(accumulatedThinking);
-        } else if (parsed.type === "card" && parsed.cards) {
-          partialCards = parsed.cards;
-          onPartialUpdate?.({ type: "card", cards: partialCards });
-        } else if (parsed.type === "partial" && parsed.content) {
-          partialResult = parsed.content;
-          onPartialUpdate?.({ type: "partial", content: partialResult });
-        } else if (parsed.type === "complete") {
-          if (parsed.thinkingText) onThinkingUpdate?.(parsed.thinkingText);
-          if (parsed.cards) cards = parsed.cards;
-          if (parsed.result) result = parsed.result;
-        } else if (parsed.type === "error") {
-          throw new Error(parsed.error || "Action failed");
-        }
-      }
-    }
+    });
+    signal?.throwIfAborted();
 
     // Return final result
     if (cards.length > 0) {
@@ -456,37 +397,6 @@ export class BoardSessionApi {
       }
       throw new BoardApiError(
         error instanceof Error ? error.message : "Failed to delete Board session"
-      );
-    }
-  }
-
-  async updateSessionName(
-    userId: string,
-    sessionId: string,
-    sessionName: string
-  ): Promise<void> {
-    try {
-      const response = await fetch(
-        `${API_BASE_URL}/api/board/sessions/${userId}/${sessionId}/name`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionName }),
-        }
-      );
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new BoardApiError(
-          errorData.error || `HTTP ${response.status}: ${response.statusText}`
-        );
-      }
-    } catch (error) {
-      if (error instanceof BoardApiError) {
-        throw error;
-      }
-      throw new BoardApiError(
-        error instanceof Error ? error.message : "Failed to update session name"
       );
     }
   }

@@ -2,7 +2,7 @@
 Welcome to **MasterG** 📚
 
 ## Project Overview  
-**MasterG** is a lightweight, multilingual AI-powered educational platform that generates curriculum-aligned content in 22+ Indian languages. Designed for **100% offline operation** with **zero reliance on cloud services**, MasterG runs efficiently on low-resource devices (4-8GB RAM) without requiring internet connectivity.
+**MasterG** is a lightweight, multilingual AI-powered educational platform that generates curriculum-aligned content in 22+ Indian languages. Designed to work **100% offline** with **no reliance on cloud services**, MasterG runs efficiently on low-resource devices (4-8GB RAM) without requiring internet connectivity.
 
 **🏆 MasterG Won First Place at Eduthon Techfest IIT B 29th Edition 🎉**
 
@@ -13,14 +13,12 @@ Welcome to **MasterG** 📚
 - **Vite**  
 - **Tailwind CSS**  
 - **React Router DOM**  
-- **Recharts** (Data Visualization)  
 - **KaTeX** (Math Rendering)  
 - **HTML5 Canvas API**  
 
 ### **Backend**  
-- **Node.js + Express** with TypeScript  
-- **MongoDB** (Local session management)  
-- **ChromaDB** (Local vector embeddings)  
+- **Bun 1.5** with TypeScript (HTTP server, tests, package manager)  
+- **SQLite** (`bun:sqlite`: chats, documents and search vectors in one file)  
 - **Tesseract.js** (OCR)  
 - **Ollama** (Local AI inference)  
 
@@ -33,8 +31,10 @@ Welcome to **MasterG** 📚
 
 ### **AI & Machine Learning**  
 - **DeepSeek-R1 1.5B** (Local reasoning model)  
-- **NLLB-200 600M** (Local multilingual translation)  
-- **ChromaDB** (Local vector database)  
+- **EmbeddingGemma** (Local embeddings for document search)  
+- **NLLB-200 600M** (Local multilingual translation, int8 on CTranslate2)  
+- **Groq** (Optional: large, very fast cloud models for Stitch)  
+- **Modal** (Optional: the same models on a cloud GPU that starts on demand)  
 - **Tesseract.js** (Local OCR)  
 
 ## Features  
@@ -50,39 +50,55 @@ Welcome to **MasterG** 📚
    ```bash
    git clone https://github.com/ayuxy027/MasterG.git
    ```
-2. **Install frontend dependencies:**  
+2. **Install [Bun](https://bun.sh) 1.5 or later, then the dependencies:**  
    ```bash
-   cd frontend
-   npm install
+   cd MasterG/backend && bun install
+   cd ../frontend && bun install
    ```
-3. **Install backend dependencies:**  
+3. **Install [Ollama](https://ollama.com) and pull the models:**  
    ```bash
-   cd ../backend
-   npm install
-   ```
-4. **Setup Ollama (Required for AI features):**  
-   ```bash
-   # Install Ollama from https://ollama.ai
-   # Pull required models
    ollama pull deepseek-r1:1.5b
+   ollama pull embeddinggemma
    ```
-5. **Setup ChromaDB (Required for vector storage):**  
+4. **Set up translation (Python 3.9 or later, 0.6 GB download):**  
    ```bash
-   # ChromaDB runs locally, no cloud setup needed
-   # Follow ChromaDB installation guide
+   cd backend/proxy
+   python3 -m venv venv
+   venv/bin/pip install -r requirements.txt
+   venv/bin/python setup_models.py
    ```
-6. **Start backend server:**  
+5. **Get the language data for reading images, so that works offline too (about 3 MB):**  
    ```bash
-   cd backend
-   npm run dev
+   cd backend && bun run setup:ocr
    ```
-7. **Start frontend development server:**  
+6. **Start the backend and the frontend, each in its own terminal:**  
    ```bash
-   cd frontend
-   npm run dev
+   cd backend && bun run dev
+   cd frontend && bun run dev
    ```
 
-**Note:** MasterG is **100% offline** and requires **no external API keys** or cloud services. All AI processing happens locally using Ollama and local models.
+There is no database to install: the backend creates `backend/data/masterg.db`.
+
+**Note:** MasterG works **100% offline** and needs **no API keys**. All AI runs locally unless you choose Cloud in Stitch.
+
+### Optional: fast cloud models for Stitch
+With internet, Stitch can use large models on [Groq](https://console.groq.com/keys). Put a key in `backend/.env`, restart the backend and choose **Cloud** in Stitch:
+```bash
+GROQ_API_KEY=your-key
+```
+Lessons written in Cloud mode are sent to Groq. Translation is always Meta's NLLB-200, on your computer, in both modes. **This computer** stays the default and never uses the internet.
+
+### Optional: cloud GPU for Stitch
+Used for Cloud when there is no Groq key.
+On a slow computer, Stitch can run the same models on a [Modal](https://modal.com) GPU. It starts when a lesson needs it and stops 2 minutes after the last request.
+```bash
+pip install modal && modal setup
+modal deploy gpu/modal_app.py
+modal workspace proxy-tokens create --name masterg
+```
+Put the URL and the token in `backend/.env` as shown in `backend/.env.example`.
+
+How it all fits together: [frontend/ARCHITECTURE.md](frontend/ARCHITECTURE.md).
 
 ## Contributing  
 **Contributions are welcomed!** 😁  

@@ -1,5 +1,3 @@
-import { RAG_CONSTANTS } from "../config/ragConstants";
-
 interface RankedChunk {
   content: string;
   metadata: any;
@@ -32,21 +30,6 @@ export class RerankerService {
 
     // Don't force low-quality chunks - return empty if none are relevant
     return filtered;
-  }
-
-  computeCosineSimilarity(queryEmbed: number[], chunkEmbed: number[]): number {
-    let dotProduct = 0;
-    let queryMag = 0;
-    let chunkMag = 0;
-
-    for (let i = 0; i < queryEmbed.length; i++) {
-      dotProduct += queryEmbed[i] * chunkEmbed[i];
-      queryMag += queryEmbed[i] * queryEmbed[i];
-      chunkMag += chunkEmbed[i] * chunkEmbed[i];
-    }
-
-    const magnitude = Math.sqrt(queryMag) * Math.sqrt(chunkMag);
-    return magnitude > 0 ? dotProduct / magnitude : 0;
   }
 }
 

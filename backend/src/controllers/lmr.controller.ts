@@ -1,10 +1,133 @@
-import { Request, Response } from "express";
-import { lmrService } from "../services/lmr.service";
-import { pdfGeneratorService } from "../services/pdfGenerator.service";
+import { Request, Response, publicMessage } from "../http";
+import {
+  lmrService,
+  resolveLanguageName,
+  type LMRContent,
+} from "../services/lmr.service";
 import { LanguageCode } from "../config/constants";
 import { uploadController } from "./upload.controller";
-import { LMRHistoryModel } from "../models/lmr.model";
+import { db, fromJson, now, toJson } from "../db";
 import { SupportedLanguageCode } from "../services/language.service";
+
+type Part = keyof LMRContent;
+
+/** A generated part, kept with the language and tone it was made for. */
+interface Cached<T> {
+  language: string;
+  tone?: string;
+  data: T;
+}
+
+const COLUMNS: Record<Part, string> = {
+  summary: "summary_json",
+  questions: "questions_json",
+  quiz: "quiz_json",
+  recallNotes: "recall_notes_json",
+};
+
+function readCache<K extends Part>(
+  fileId: string,
+  part: K,
+  language: string,
+  tone?: string
+): LMRContent[K] | undefined {
+  const row = db
+    .query(`SELECT ${COLUMNS[part]} AS json FROM lmr_history WHERE file_id = $fileId`)
+    .get({ fileId }) as { json: string | null } | null;
+  const cached = fromJson<Cached<LMRContent[K]> | null>(row?.json, null);
+  if (!cached || cached.language !== resolveLanguageName(language)) return;
+  if (tone !== undefined && cached.tone !== tone) return;
+  return cached.data;
+}
+
+/** Does nothing for a file that was not uploaded through LMR. */
+function writeCache<K extends Part>(
+  fileId: string,
+  part: K,
+  data: LMRContent[K],
+  language: string,
+  tone?: string
+): void {
+  // An empty list is a failed generation: ask the model again next time
+  if (Array.isArray(data) && data.length === 0) return;
+  try {
+    db.query(
+      `UPDATE lmr_history SET ${COLUMNS[part]} = $json, language = $language,
+         tone = COALESCE($tone, tone), updated_at = $at WHERE file_id = $fileId`
+    ).run({
+      fileId,
+      json: toJson({ language: resolveLanguageName(language), tone, data }),
+      language,
+      tone: tone ?? null,
+      at: now(),
+    });
+  } catch (error) {
+    console.error("LMR cache write failed:", (error as Error).message);
+  }
+}
+
+/** Serve all four parts, generating and saving the ones not cached. */
+function allContent(
+  fileId: string,
+  language: string,
+  signal: AbortSignal,
+  summaryTone?: string
+): Promise<LMRContent> {
+  const cached: Partial<LMRContent> = {
+    summary: readCache(fileId, "summary", language, summaryTone),
+    questions: readCache(fileId, "questions", language),
+    quiz: readCache(fileId, "quiz", language),
+    recallNotes: readCache(fileId, "recallNotes", language),
+  };
+  return lmrService.getAllContent(
+    fileId,
+    language as LanguageCode,
+    cached,
+    signal,
+    (part, value) =>
+      writeCache(fileId, part, value, language, part === "summary" ? "professional" : undefined)
+  );
+}
+
+interface HistoryRow {
+  id: string;
+  file_id: string;
+  file_name: string;
+  user_id: string | null;
+  session_id: string | null;
+  language: string;
+  tone: string;
+  summary_json: string | null;
+  questions_json: string | null;
+  quiz_json: string | null;
+  recall_notes_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function toHistory(row: HistoryRow) {
+  const data = <T>(json: string | null) =>
+    fromJson<Cached<T> | null>(json, null)?.data;
+  return {
+    _id: row.id,
+    fileId: row.file_id,
+    fileName: row.file_name,
+    userId: row.user_id ?? undefined,
+    sessionId: row.session_id ?? undefined,
+    language: row.language,
+    tone: row.tone,
+    hasSummary: row.summary_json !== null,
+    hasQuestions: row.questions_json !== null,
+    hasQuiz: row.quiz_json !== null,
+    hasRecallNotes: row.recall_notes_json !== null,
+    summary: data(row.summary_json),
+    questions: data(row.questions_json) ?? [],
+    quiz: data(row.quiz_json) ?? [],
+    recallNotes: data(row.recall_notes_json) ?? [],
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  };
+}
 
 export class LMRController {
   /**
@@ -19,15 +142,22 @@ export class LMRController {
       // Override json to intercept response and save history
       res.json = function (body: any) {
         if (body.success && body.fileId) {
-          // Save to history in background
-          LMRHistoryModel.create({
-            fileId: body.fileId,
-            fileName: body.fileName || req.file?.originalname || "Unknown",
-            userId: req.body.userId,
-            sessionId: req.body.sessionId,
-            language: "english",
-            tone: "professional",
-          }).catch(() => { });
+          try {
+            db.query(
+              `INSERT OR IGNORE INTO lmr_history
+                 (id, file_id, file_name, user_id, session_id, created_at, updated_at)
+               VALUES ($id, $fileId, $fileName, $userId, $sessionId, $at, $at)`
+            ).run({
+              id: crypto.randomUUID(),
+              fileId: body.fileId,
+              fileName: body.fileName || req.file?.originalname || "Unknown",
+              userId: req.body.userId ?? null,
+              sessionId: req.body.sessionId ?? null,
+              at: now(),
+            });
+          } catch (error) {
+            console.error("LMR history write failed:", (error as Error).message);
+          }
         }
         return originalJson(body);
       };
@@ -38,7 +168,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to upload document",
+          publicMessage(error, "Failed to upload document"),
       });
     }
   }
@@ -58,33 +188,19 @@ export class LMRController {
         return;
       }
 
-      // Check if we have cached content in history
-      const history = await LMRHistoryModel.findOne({ fileId });
-      if (
-        history?.hasSummary &&
-        history.summary &&
-        history.language === language &&
-        history.tone === tone
-      ) {
-        res.status(200).json({
-          success: true,
-          data: history.summary,
-        });
+      const cached = readCache(fileId, "summary", language, tone);
+      if (cached) {
+        res.status(200).json({ success: true, data: cached });
         return;
       }
 
       const summary = await lmrService.generateSummary(
         fileId,
         language as LanguageCode,
-        tone
+        tone,
+        req.signal
       );
-
-      // Update history with content
-      await LMRHistoryModel.findOneAndUpdate(
-        { fileId },
-        { hasSummary: true, summary, language, tone, updatedAt: new Date() },
-        { upsert: false }
-      ).catch(() => { });
+      writeCache(fileId, "summary", summary, language, tone);
 
       res.status(200).json({
         success: true,
@@ -94,7 +210,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to generate summary",
+          publicMessage(error, "Failed to generate summary"),
       });
     }
   }
@@ -114,33 +230,19 @@ export class LMRController {
         return;
       }
 
-      // Check if we have cached content in history
-      const history = await LMRHistoryModel.findOne({ fileId });
-      if (
-        history?.hasQuestions &&
-        history.questions &&
-        history.questions.length > 0 &&
-        history.language === language
-      ) {
-        res.status(200).json({
-          success: true,
-          data: history.questions,
-        });
+      const cached = readCache(fileId, "questions", language);
+      if (cached) {
+        res.status(200).json({ success: true, data: cached });
         return;
       }
 
       const questions = await lmrService.generateQuestions(
         fileId,
         language as LanguageCode,
-        parseInt(count)
+        parseInt(count) || 10,
+        req.signal
       );
-
-      // Update history with content
-      await LMRHistoryModel.findOneAndUpdate(
-        { fileId },
-        { hasQuestions: true, questions, language, updatedAt: new Date() },
-        { upsert: false }
-      ).catch(() => { });
+      writeCache(fileId, "questions", questions, language);
 
       res.status(200).json({
         success: true,
@@ -150,9 +252,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error
-            ? error.message
-            : "Failed to generate questions",
+          publicMessage(error, "Failed to generate questions"),
       });
     }
   }
@@ -172,33 +272,19 @@ export class LMRController {
         return;
       }
 
-      // Check if we have cached content in history
-      const history = await LMRHistoryModel.findOne({ fileId });
-      if (
-        history?.hasQuiz &&
-        history.quiz &&
-        history.quiz.length > 0 &&
-        history.language === language
-      ) {
-        res.status(200).json({
-          success: true,
-          data: history.quiz,
-        });
+      const cached = readCache(fileId, "quiz", language);
+      if (cached) {
+        res.status(200).json({ success: true, data: cached });
         return;
       }
 
       const quiz = await lmrService.generateQuiz(
         fileId,
         language as LanguageCode,
-        parseInt(count)
+        parseInt(count) || 10,
+        req.signal
       );
-
-      // Update history with content
-      await LMRHistoryModel.findOneAndUpdate(
-        { fileId },
-        { hasQuiz: true, quiz, language, updatedAt: new Date() },
-        { upsert: false }
-      ).catch(() => { });
+      writeCache(fileId, "quiz", quiz, language);
 
       res.status(200).json({
         success: true,
@@ -208,7 +294,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to generate quiz",
+          publicMessage(error, "Failed to generate quiz"),
       });
     }
   }
@@ -228,32 +314,18 @@ export class LMRController {
         return;
       }
 
-      // Check if we have cached content in history
-      const history = await LMRHistoryModel.findOne({ fileId });
-      if (
-        history?.hasRecallNotes &&
-        history.recallNotes &&
-        history.recallNotes.length > 0 &&
-        history.language === language
-      ) {
-        res.status(200).json({
-          success: true,
-          data: history.recallNotes,
-        });
+      const cached = readCache(fileId, "recallNotes", language);
+      if (cached) {
+        res.status(200).json({ success: true, data: cached });
         return;
       }
 
       const recallNotes = await lmrService.generateRecallNotes(
         fileId,
-        language as LanguageCode
+        language as LanguageCode,
+        req.signal
       );
-
-      // Update history with content
-      await LMRHistoryModel.findOneAndUpdate(
-        { fileId },
-        { hasRecallNotes: true, recallNotes, language, updatedAt: new Date() },
-        { upsert: false }
-      ).catch(() => { });
+      writeCache(fileId, "recallNotes", recallNotes, language);
 
       res.status(200).json({
         success: true,
@@ -263,9 +335,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error
-            ? error.message
-            : "Failed to generate recall notes",
+          publicMessage(error, "Failed to generate recall notes"),
       });
     }
   }
@@ -286,11 +356,7 @@ export class LMRController {
       }
 
 
-
-      const content = await lmrService.getAllContent(
-        fileId,
-        language as LanguageCode
-      );
+      const content = await allContent(fileId, language, req.signal, "professional");
 
       res.status(200).json({
         success: true,
@@ -300,57 +366,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to generate content",
-      });
-    }
-  }
-
-  /**
-   * Download PDF with all generated content
-   */
-  async downloadPDF(req: Request, res: Response): Promise<void> {
-    try {
-      const { fileId, language = "english", fileName = "LMR-Notes" } = req.body;
-
-      if (!fileId) {
-        res.status(400).json({
-          success: false,
-          error: "fileId is required",
-        });
-        return;
-      }
-
-
-
-      // Generate all content
-      const content = await lmrService.getAllContent(
-        fileId,
-        language as LanguageCode
-      );
-
-      // Generate PDF
-      const pdfBuffer = await pdfGeneratorService.generateLMRPDF(
-        fileName,
-        content.summary,
-        content.questions,
-        content.quiz,
-        content.recallNotes
-      );
-
-      // Set headers for PDF download
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="${fileName}-LMR-${Date.now()}.pdf"`
-      );
-      res.setHeader("Content-Length", pdfBuffer.length);
-
-      res.send(pdfBuffer);
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        error:
-          error instanceof Error ? error.message : "Failed to generate PDF",
+          publicMessage(error, "Failed to generate content"),
       });
     }
   }
@@ -370,14 +386,25 @@ export class LMRController {
         return;
       }
 
-      const query: any = {};
-      if (userId) query.userId = userId;
-      if (sessionId) query.sessionId = sessionId;
+      const filters: string[] = [];
+      if (userId) filters.push("user_id = $userId");
+      if (sessionId) filters.push("session_id = $sessionId");
+      const max = Math.min(100, Math.max(1, parseInt(limit as string) || 10));
 
-      const history = await LMRHistoryModel.find(query)
-        .sort({ createdAt: -1 })
-        .limit(parseInt(limit as string))
-        .lean();
+      const rows = db
+        .query(
+          `SELECT id, file_id, file_name, user_id, session_id, language, tone,
+                  summary_json, questions_json, quiz_json, recall_notes_json,
+                  created_at, updated_at
+           FROM lmr_history WHERE ${filters.join(" AND ")}
+           ORDER BY created_at DESC LIMIT $max`
+        )
+        .all({
+          max,
+          ...(userId ? { userId: String(userId) } : {}),
+          ...(sessionId ? { sessionId: String(sessionId) } : {}),
+        }) as HistoryRow[];
+      const history = rows.map(toHistory);
 
       res.status(200).json({
         success: true,
@@ -387,7 +414,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to fetch history",
+          publicMessage(error, "Failed to fetch history"),
       });
     }
   }
@@ -407,9 +434,9 @@ export class LMRController {
         return;
       }
 
-      const result = await LMRHistoryModel.findByIdAndDelete(id);
+      const { changes } = db.query("DELETE FROM lmr_history WHERE id = $id").run({ id });
 
-      if (!result) {
+      if (changes === 0) {
         res.status(404).json({
           success: false,
           error: "History entry not found",
@@ -425,7 +452,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to delete history",
+          publicMessage(error, "Failed to delete history"),
       });
     }
   }
@@ -462,11 +489,10 @@ export class LMRController {
         return;
       }
 
-      console.log(`🌐 Translating LMR content to ${targetLanguage}...`);
-
       const translated = await lmrService.translateContent(
         content,
-        targetLanguage as SupportedLanguageCode
+        targetLanguage as SupportedLanguageCode,
+        req.signal
       );
 
       res.status(200).json({
@@ -478,7 +504,7 @@ export class LMRController {
       res.status(500).json({
         success: false,
         error:
-          error instanceof Error ? error.message : "Failed to translate content",
+          publicMessage(error, "Failed to translate content"),
       });
     }
   }

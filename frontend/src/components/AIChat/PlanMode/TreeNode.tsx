@@ -5,7 +5,6 @@ interface TreeNodeProps {
     node: TreeNodeType;
     depth: number;
     nodePath: string[];
-    documentName: string;
     onStudy: (node: TreeNodeType) => void;
     optimizingNodeId?: string | null;
 }
@@ -14,7 +13,6 @@ const TreeNodeComponent: React.FC<TreeNodeProps> = ({
     node,
     depth,
     nodePath,
-    documentName,
     onStudy,
     optimizingNodeId = null,
 }) => {
@@ -150,7 +148,6 @@ const TreeNodeComponent: React.FC<TreeNodeProps> = ({
                             node={child}
                             depth={depth + 1}
                             nodePath={currentPath}
-                            documentName={documentName}
                             onStudy={onStudy}
                             optimizingNodeId={optimizingNodeId}
                         />

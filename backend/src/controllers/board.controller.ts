@@ -1,5 +1,11 @@
-import { Request, Response } from "express";
-import { boardService, BoardSessionData } from "../services/board.service";
+import { Request, Response } from "../http";
+import { boardService } from "../services/board.service";
+
+/** Send a session the service has already serialised. */
+function sendSession(res: Response, session: string): void {
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.status(200).send(`{"success":true,"session":${session}}`);
+}
 
 export class BoardController {
   /**
@@ -18,24 +24,20 @@ export class BoardController {
         return;
       }
 
-      const sessions = await boardService.getAllSessionsForUser(userId);
+      const sessions = boardService.getAllSessionsForUser(userId);
 
       res.status(200).json({
         success: true,
         sessions: sessions.map((s) => ({
-          sessionId: s.sessionId,
+          ...s,
           sessionName: s.sessionName || `Board ${s.sessionId.slice(-8)}`,
-          updatedAt: s.updatedAt,
-          cardCount: s.cards.length,
-          stickyNoteCount: s.stickyNotes.length,
-          drawingPathCount: s.drawingPaths.length,
         })),
       });
     } catch (error: any) {
       console.error("Error getting Board sessions:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to get Board sessions",
+        error: "Failed to get Board sessions",
       });
     }
   }
@@ -56,7 +58,7 @@ export class BoardController {
         return;
       }
 
-      const session = await boardService.getSession(userId, sessionId);
+      const session = boardService.getSession(userId, sessionId);
 
       if (!session) {
         res.status(404).json({
@@ -66,15 +68,12 @@ export class BoardController {
         return;
       }
 
-      res.status(200).json({
-        success: true,
-        session,
-      });
+      sendSession(res, session);
     } catch (error: any) {
       console.error("Error getting Board session:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to get Board session",
+        error: "Failed to get Board session",
       });
     }
   }
@@ -103,7 +102,7 @@ export class BoardController {
         return;
       }
 
-      const session = await boardService.saveSession(userId, sessionId, {
+      const session = boardService.saveSession(userId, sessionId, {
         sessionName,
         drawingPaths,
         cards,
@@ -112,15 +111,12 @@ export class BoardController {
         zoom,
       });
 
-      res.status(200).json({
-        success: true,
-        session,
-      });
+      sendSession(res, session);
     } catch (error: any) {
       console.error("Error saving Board session:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to save Board session",
+        error: "Failed to save Board session",
       });
     }
   }
@@ -141,7 +137,7 @@ export class BoardController {
         return;
       }
 
-      const deleted = await boardService.deleteSession(userId, sessionId);
+      const deleted = boardService.deleteSession(userId, sessionId);
 
       if (!deleted) {
         res.status(404).json({
@@ -159,7 +155,7 @@ export class BoardController {
       console.error("Error deleting Board session:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to delete Board session",
+        error: "Failed to delete Board session",
       });
     }
   }
@@ -189,7 +185,7 @@ export class BoardController {
         return;
       }
 
-      const updated = await boardService.updateSessionName(
+      const updated = boardService.updateSessionName(
         userId,
         sessionId,
         sessionName
@@ -211,7 +207,7 @@ export class BoardController {
       console.error("Error updating Board session name:", error);
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to update session name",
+        error: "Failed to update session name",
       });
     }
   }

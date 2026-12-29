@@ -101,7 +101,20 @@ const LanguagePicker: React.FC<LanguagePickerProps> = ({
   };
 
   return (
-    <div className={`relative ${className}`}>
+    <div
+      className={`relative ${className}`}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || !isOpen) return;
+        setIsOpen(false);
+        setQuery("");
+        event.currentTarget.querySelector("button")?.focus();
+      }}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget)) return;
+        setIsOpen(false);
+        setQuery("");
+      }}
+    >
       <button
         type="button"
         disabled={disabled}
@@ -117,7 +130,8 @@ const LanguagePicker: React.FC<LanguagePickerProps> = ({
       </button>
 
       {isOpen && (
-        <div className="absolute z-50 mt-1 w-64 max-w-[90vw] bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden">
+        // Safari does not focus a clicked button, which would close the list before the click lands.
+        <div onMouseDown={(event) => event.target instanceof HTMLInputElement || event.preventDefault()} className="absolute z-50 mt-1 w-64 max-w-[90vw] bg-white border border-gray-200 rounded-xl shadow-xl overflow-hidden">
           <div className="flex items-center gap-2 px-3 py-2 border-b border-gray-100 bg-gray-50">
             <Search className="w-4 h-4 text-gray-400" />
             <input

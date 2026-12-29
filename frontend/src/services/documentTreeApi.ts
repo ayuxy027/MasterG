@@ -1,4 +1,4 @@
-import type { DocumentTree, LearningPlan, TreeNode } from "../types/documentTree";
+import type { DocumentTree } from "../types/documentTree";
 import { API_BASE_URL } from "../config/api";
 
 export async function extractDocumentTree(
@@ -44,25 +44,4 @@ export async function getDocumentTree(
 
     const data = await response.json();
     return data.tree || null;
-}
-
-export async function generateLearningPath(
-    documentId: string,
-    rootNodes: TreeNode[]
-): Promise<LearningPlan> {
-    const response = await fetch(
-        `${API_BASE_URL}/api/document-tree/generate-learning-path`,
-        {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ documentId, rootNodes }),
-        }
-    );
-
-    if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        throw new Error(err.message || "Failed to generate learning path");
-    }
-
-    return response.json();
 }

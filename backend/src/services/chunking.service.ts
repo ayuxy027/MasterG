@@ -1,8 +1,16 @@
-import { v4 as uuidv4 } from "uuid";
 import { Chunk, ChunkMetadata } from "../types";
 import { RAG_CONSTANTS } from "../config/ragConstants";
 import { languageService } from "./language.service";
 import { countTokens, splitRecursively } from "../utils/tokenCounter";
+
+/** The last words of the previous chunk, within the overlap budget. */
+function overlapFrom(previous: string): string {
+  const words = previous.trim().split(/\s+/).slice(-Math.floor(RAG_CONSTANTS.OVERLAP_TOK / 2));
+  while (words.length && countTokens(words.join(' ')) > RAG_CONSTANTS.OVERLAP_TOK) {
+    words.shift();
+  }
+  return words.join(' ');
+}
 
 export class ChunkingService {
   async createChunks(
@@ -12,7 +20,7 @@ export class ChunkingService {
     pageNumber: number,
     userId?: string
   ): Promise<Chunk[]> {
-    const languageDetection = languageService.detectLanguage(text);
+    const language = languageService.detectLanguage(text);
 
     const textChunks = splitRecursively(text, RAG_CONSTANTS.CHUNK_TOK);
 
@@ -23,16 +31,7 @@ export class ChunkingService {
 
       if (content.length === 0) continue;
 
-      const tokenCount = countTokens(content);
-
-      let overlapContent = '';
-      if (i > 0) {
-        const prevChunk = textChunks[i - 1];
-        const words = prevChunk.trim().split(/\s+/);
-        const overlapWords = words.slice(-Math.floor(RAG_CONSTANTS.OVERLAP_TOK / 2));
-        overlapContent = overlapWords.join(' ');
-      }
-
+      const overlapContent = i > 0 ? overlapFrom(textChunks[i - 1]) : '';
       const finalContent = overlapContent ? `${overlapContent} ${content}` : content;
 
       const metadata: ChunkMetadata = {
@@ -42,18 +41,17 @@ export class ChunkingService {
         chunkIndex: i,
         timestamp: new Date().toISOString(),
         userId,
-        language: languageDetection.languageCode,
-        languageConfidence: languageDetection.confidence,
+        language,
       };
 
       chunks.push({
-        id: uuidv4(),
+        id: crypto.randomUUID(),
         content: finalContent,
         metadata,
       });
     }
 
-    return chunks.filter(chunk => countTokens(chunk.content) <= RAG_CONSTANTS.CHUNK_TOK * 1.2);
+    return chunks;
   }
 }
 

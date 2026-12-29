@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { stitchAPI, StitchApiError } from "../services/stitchApi";
+import { stitchAPI } from "../services/stitchApi";
 import { Check, X, AlertTriangle, RotateCw, HelpCircle } from "lucide-react";
 
 interface ServiceStatus {
@@ -31,89 +31,54 @@ const PlaygroundPage: React.FC = () => {
   const [translationResult, setTranslationResult] = useState("");
   const [translationLoading, setTranslationLoading] = useState(false);
   const [translationError, setTranslationError] = useState<string | null>(null);
-  const [translationStreaming, setTranslationStreaming] = useState(true);
 
   // Check service statuses
   useEffect(() => {
-    checkOllamaStatus();
-    checkNllbStatus();
-    // Refresh status every 10 seconds
-    const interval = setInterval(() => {
-      checkOllamaStatus();
-      checkNllbStatus();
-    }, 10000);
+    checkStatus();
+    const interval = setInterval(checkStatus, 10000);
     return () => clearInterval(interval);
   }, []);
 
-  const checkOllamaStatus = async () => {
+  const checkStatus = async () => {
+    const lastChecked = new Date();
     try {
-      const status = await stitchAPI.checkStatus();
+      const { chat, chatModel, translation } = (await stitchAPI.status()).local;
       setOllamaStatus({
         name: "Ollama (DeepSeek R1)",
-        status: status.connected ? "connected" : "disconnected",
-        details: status.connected
-          ? `${status.models?.length || 0} model(s) available`
-          : "Not connected",
-        lastChecked: new Date(),
+        status: chat === "ready" ? "connected" : "disconnected",
+        details: { ready: `${chatModel} is installed`, missing: `${chatModel} is not installed`, offline: "Not connected" }[chat],
+        lastChecked,
       });
-    } catch (err) {
-      setOllamaStatus({
-        name: "Ollama (DeepSeek R1)",
-        status: "error",
-        details: err instanceof Error ? err.message : "Connection failed",
-        lastChecked: new Date(),
-      });
-    }
-  };
-
-  const checkNllbStatus = async () => {
-    try {
-      const status = await stitchAPI.checkNLLBStatus();
       setNllbStatus({
         name: "NLLB-200",
-        status: status.connected ? "connected" : status.enabled ? "error" : "disconnected",
-        details: status.enabled 
-          ? (status.connected ? "Model loaded and ready" : status.error || "Service error")
-          : "Not enabled (set NLLB_ENABLED=true)",
-        lastChecked: new Date(),
+        status: translation === "running" || translation === "stopped" ? "connected" : translation === "failed" ? "error" : "disconnected",
+        details: {
+          running: "Model loaded",
+          stopped: "Installed. It loads with the first translation",
+          failed: "Failed to start, see the server log",
+          missing: "Not installed. Run proxy/setup_models.py",
+          disabled: "Not enabled (set NLLB_ENABLED=true)",
+        }[translation],
+        lastChecked,
       });
-    } catch (err) {
-      setNllbStatus({
-        name: "NLLB-200",
-        status: "error",
-        details: err instanceof Error ? err.message : "Service unavailable",
-        lastChecked: new Date(),
-      });
+    } catch (error) {
+      const details = error instanceof Error ? error.message : "Connection failed";
+      setOllamaStatus({ name: "Ollama (DeepSeek R1)", status: "error", details, lastChecked });
+      setNllbStatus({ name: "NLLB-200", status: "error", details, lastChecked });
     }
   };
-
 
   const testOllama = async () => {
     setOllamaLoading(true);
     setOllamaError(null);
     setOllamaResponse("");
     try {
-      const result = await stitchAPI.generateContent({
-        topic: ollamaPrompt,
-        language: "en",
-        grade: "8",
-        subject: "science",
-        curriculum: "ncert",
-        culturalContext: false,
+      let text = "";
+      await stitchAPI.generate({ topic: ollamaPrompt, grade: "8", subject: "science" }, { mode: "local" }, (event) => {
+        if (event.type === "response") setOllamaResponse((text += event.content));
       });
-      if (result.success && result.content) {
-        setOllamaResponse(result.content);
-      } else {
-        setOllamaError(result.error || "Generation failed");
-      }
-    } catch (err) {
-      setOllamaError(
-        err instanceof StitchApiError
-          ? err.message
-          : err instanceof Error
-          ? err.message
-          : "Failed to generate content"
-      );
+    } catch (error) {
+      setOllamaError(error instanceof Error ? error.message : "Failed to generate content");
     } finally {
       setOllamaLoading(false);
     }
@@ -124,50 +89,10 @@ const PlaygroundPage: React.FC = () => {
     setTranslationError(null);
     setTranslationResult("");
     try {
-      if (translationStreaming) {
-        await stitchAPI.translateContentStream(
-          {
-            text: translationText,
-            sourceLanguage: translationSource,
-            targetLanguage: translationTarget,
-          },
-          (chunk) => {
-            if (chunk.type === "error" || chunk.success === false) {
-              setTranslationError(chunk.error || "Streaming translation error");
-              return;
-            }
-
-            if (chunk.type === "chunk" && chunk.translated) {
-              // Append sentence-by-sentence
-              setTranslationResult((prev) =>
-                prev ? `${prev}\n${chunk.translated}` : chunk.translated || ""
-              );
-            } else if (chunk.type === "complete" && chunk.translated) {
-              // Optionally replace with full combined translation
-              setTranslationResult(chunk.translated);
-            }
-          }
-        );
-      } else {
-        const result = await stitchAPI.translateContent({
-          text: translationText,
-          sourceLanguage: translationSource,
-          targetLanguage: translationTarget,
-        });
-        if (result.success && result.translated) {
-          setTranslationResult(result.translated);
-        } else {
-          setTranslationError(result.error || "Translation failed");
-        }
-      }
-    } catch (err) {
-      setTranslationError(
-        err instanceof StitchApiError
-          ? err.message
-          : err instanceof Error
-          ? err.message
-          : "Translation failed"
-      );
+      const options = { sourceLanguage: translationSource };
+      setTranslationResult(await stitchAPI.translateText(translationText, translationTarget, options));
+    } catch (error) {
+      setTranslationError(error instanceof Error ? error.message : "Translation failed");
     } finally {
       setTranslationLoading(false);
     }
@@ -225,7 +150,7 @@ const PlaygroundPage: React.FC = () => {
               </p>
             )}
             <button
-              onClick={checkOllamaStatus}
+              onClick={checkStatus}
               className="mt-3 text-xs px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-70"
             >
               Refresh
@@ -245,7 +170,7 @@ const PlaygroundPage: React.FC = () => {
               </p>
             )}
             <button
-              onClick={checkNllbStatus}
+              onClick={checkStatus}
               className="mt-3 text-xs px-3 py-1 bg-white bg-opacity-50 rounded hover:bg-opacity-70"
             >
               Refresh
@@ -310,17 +235,6 @@ const PlaygroundPage: React.FC = () => {
           <div className="bg-white rounded-lg shadow p-6">
             <h2 className="text-xl font-semibold mb-4">Test Translation (NLLB-200)</h2>
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <label className="flex items-center gap-2 text-sm text-gray-700">
-                  <input
-                    type="checkbox"
-                    className="rounded border-gray-300"
-                    checked={translationStreaming}
-                    onChange={(e) => setTranslationStreaming(e.target.checked)}
-                  />
-                  Enable streaming (sentence-by-sentence)
-                </label>
-              </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-2">
                   Source Language

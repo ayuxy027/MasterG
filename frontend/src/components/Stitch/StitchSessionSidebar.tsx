@@ -153,7 +153,8 @@ const StitchSessionSidebar: React.FC<StitchSessionSidebarProps> = ({
                     e.stopPropagation();
                     onDeleteSession(session.sessionId);
                   }}
-                  className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 p-1.5 hover:bg-red-100 rounded-lg transition-all z-10"
+                  aria-label={`Delete ${getSessionDisplayName(session)}`}
+                  className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1.5 hover:bg-red-100 rounded-lg transition-all z-10"
                   title="Delete session"
                 >
                   <svg
@@ -174,7 +175,10 @@ const StitchSessionSidebar: React.FC<StitchSessionSidebarProps> = ({
                 {/* Session content */}
                 <div className="pr-6">
                   <h3 className="text-sm font-semibold text-gray-900 mb-1.5 line-clamp-2">
-                    {getSessionDisplayName(session)}
+                    {/* A button so the keyboard can open it; the click reaches the card. */}
+                    <button type="button" aria-current={currentSessionId === session.sessionId} className="text-left">
+                      {getSessionDisplayName(session)}
+                    </button>
                   </h3>
                   
                   <div className="flex items-center gap-2 text-xs text-gray-500 mb-2">

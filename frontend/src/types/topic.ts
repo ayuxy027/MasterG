@@ -14,9 +14,3 @@ export interface Topic {
     difficulty: 'easy' | 'medium' | 'hard';
     estimatedMinutes: number;
 }
-
-export interface AnalysisResult {
-    documentId: string;
-    documentName: string;
-    topics: Topic[];
-}

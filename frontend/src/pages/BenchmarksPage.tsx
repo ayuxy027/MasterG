@@ -1,17 +1,5 @@
 import React, { useState } from 'react';
-import {
-  BarChart,
-  Bar,
-  Area,
-  AreaChart,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-  Cell,
-} from 'recharts';
+import BarChart from '../components/ui/BarChart';
 import { CheckCircle2, XCircle, AlertTriangle, Award, ChevronRight } from 'lucide-react';
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'error';
@@ -216,104 +204,20 @@ const BenchmarksPage: React.FC = () => {
               {/* Reasoning Score Chart */}
               <div className="bg-white border border-gray-200 rounded-xl p-4">
                 <h4 className="text-base font-bold text-gray-900 mb-3">Reasoning Score (Est. GSM8K)</h4>
-                <ResponsiveContainer width="100%" height={380}>
-                  <BarChart data={llmReasoningData} margin={{ top: 20, right: 20, bottom: 60, left: 20 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      interval={0}
-                      angle={-45}
-                      textAnchor="end"
-                      height={80}
-                      axisLine={{ stroke: '#e2e8f0' }}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      domain={[0, 100]}
-                      axisLine={false}
-                      tickLine={false}
-                      tickFormatter={(value) => `${value}%`}
-                    />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                      formatter={(value: number | undefined) => {
-                        if (value === undefined) return '';
-                        return [`${value}%`, 'Reasoning Score'];
-                      }}
-                      cursor={{ fill: 'rgba(249, 115, 22, 0.05)' }}
-                    />
-                    <Bar dataKey="score" radius={[6, 6, 0, 0]}>
-                      {llmReasoningData.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={entry.fill} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+                <BarChart data={llmReasoningData} label="name" series={[{ key: 'score', name: 'Reasoning Score' }]} height={300} max={100} format={(value) => `${value}%`} />
               </div>
 
               {/* Inference Speed Chart */}
               <div className="bg-white border border-gray-200 rounded-xl p-4">
                 <h4 className="text-base font-bold text-gray-900 mb-3">Inference Speed (CPU, tokens/sec)</h4>
-                <ResponsiveContainer width="100%" height={380}>
-                  <BarChart data={llmInferenceSpeedData} margin={{ top: 20, right: 20, bottom: 60, left: 20 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      interval={0}
-                      angle={-45}
-                      textAnchor="end"
-                      height={80}
-                      axisLine={{ stroke: '#e2e8f0' }}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      axisLine={false}
-                      tickLine={false}
-                      tickFormatter={(value) => `${value} t/s`}
-                    />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                      formatter={(value: number | undefined) => {
-                        if (value === undefined) return '';
-                        return [`${value} t/s`, 'Inference Speed'];
-                      }}
-                      cursor={{ fill: 'rgba(249, 115, 22, 0.05)' }}
-                    />
-                    <Bar dataKey="speed" radius={[6, 6, 0, 0]}>
-                      {llmInferenceSpeedData.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={entry.fill} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+                <BarChart data={llmInferenceSpeedData} label="name" series={[{ key: 'speed', name: 'Inference Speed' }]} height={300} format={(value) => `${value} t/s`} />
               </div>
             </div>
 
             {/* Memory Footprint Chart */}
             <div className="bg-white border border-gray-200 rounded-xl p-4">
               <h4 className="text-base font-bold text-gray-900 mb-3">Memory Footprint: Disk Size vs RAM Usage (GB)</h4>
-              <ResponsiveContainer width="100%" height={380}>
-                <BarChart data={llmMemoryData} margin={{ top: 20, right: 30, bottom: 20, left: 20 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                  <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={{ stroke: '#e2e8f0' }} tickLine={false} />
-                  <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} tickFormatter={(value) => `${value} GB`} />
-                  <Tooltip
-                    contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                    formatter={(value: number | undefined, name: string | undefined) => {
-                      if (value === undefined) return '';
-                      const label = name === 'disk' ? 'Disk Size (Quantized)' : 'RAM Usage';
-                      return [`${value} GB`, label];
-                    }}
-                  />
-                  <Legend wrapperStyle={{ paddingTop: '20px' }} />
-                  <Bar dataKey="disk" fill="#f97316" name="Disk Size (Quantized)" radius={[6, 6, 0, 0]} />
-                  <Bar dataKey="ram" fill="#3b82f6" name="RAM Usage" radius={[6, 6, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+              <BarChart data={llmMemoryData} label="name" series={[{ key: 'disk', name: 'Disk Size (Quantized)', color: '#f97316' }, { key: 'ram', name: 'RAM Usage', color: '#3b82f6' }]} height={300} format={(value) => `${value} GB`} />
             </div>
 
             {/* Decision Matrix */}
@@ -496,67 +400,13 @@ const BenchmarksPage: React.FC = () => {
               {/* Language Coverage Chart */}
               <div className="bg-white border border-gray-200 rounded-xl p-4">
                 <h4 className="text-base font-bold text-gray-900 mb-3">Language Coverage</h4>
-                <ResponsiveContainer width="100%" height={400}>
-                  <BarChart data={translationLanguageData} margin={{ top: 20, right: 20, bottom: 80, left: 20 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fontSize: 10, fill: '#64748b' }}
-                      interval={0}
-                      angle={-45}
-                      textAnchor="end"
-                      height={100}
-                      axisLine={{ stroke: '#e2e8f0' }}
-                      tickLine={false}
-                    />
-                    <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                      formatter={(value: number | undefined) => {
-                        if (value === undefined) return '';
-                        return [`${value} languages`, 'Total Languages'];
-                      }}
-                      cursor={{ fill: 'rgba(249, 115, 22, 0.05)' }}
-                    />
-                    <Bar dataKey="languages" name="Total Languages" radius={[6, 6, 0, 0]}>
-                      {translationLanguageData.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={entry.fill} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
+                <BarChart data={translationLanguageData} label="name" series={[{ key: 'languages', name: 'Total Languages' }]} height={300} />
               </div>
 
               {/* Model Size Chart */}
               <div className="bg-white border border-gray-200 rounded-xl p-4">
                 <h4 className="text-base font-bold text-gray-900 mb-3">Model Size vs Disk Usage (GB)</h4>
-                <ResponsiveContainer width="100%" height={400}>
-                  <BarChart data={translationSizeData} margin={{ top: 20, right: 20, bottom: 80, left: 20 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fontSize: 10, fill: '#64748b' }}
-                      interval={0}
-                      angle={-45}
-                      textAnchor="end"
-                      height={100}
-                      axisLine={{ stroke: '#e2e8f0' }}
-                      tickLine={false}
-                    />
-                    <YAxis tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} tickFormatter={(value) => `${value} GB`} />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                      formatter={(value: number | undefined, name: string | undefined) => {
-                        if (value === undefined) return '';
-                        const label = name === 'modelSize' ? 'Model Size' : 'Disk Usage';
-                        return [`${value} GB`, label];
-                      }}
-                    />
-                    <Legend wrapperStyle={{ paddingTop: '20px' }} />
-                    <Bar dataKey="modelSize" fill="#f97316" name="Model Size" radius={[6, 6, 0, 0]} />
-                    <Bar dataKey="diskUsage" fill="#fb923c" name="Disk Usage" radius={[6, 6, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+                <BarChart data={translationSizeData} label="name" series={[{ key: 'modelSize', name: 'Model Size', color: '#f97316' }, { key: 'diskUsage', name: 'Disk Usage', color: '#fdba74' }]} height={300} format={(value) => `${value} GB`} />
               </div>
             </div>
 
@@ -645,60 +495,7 @@ const BenchmarksPage: React.FC = () => {
                 {/* Performance Evolution Chart */}
                 <div className="mb-6">
                   <h4 className="text-base font-bold text-gray-900 mb-3">Translation Time Evolution</h4>
-                  <ResponsiveContainer width="100%" height={400}>
-                    <AreaChart data={performanceEvolutionData} margin={{ top: 20, right: 30, bottom: 80, left: 20 }}>
-                      <defs>
-                        <linearGradient id="colorTime" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#fed7aa" stopOpacity={0.6} />
-                          <stop offset="95%" stopColor="#fed7aa" stopOpacity={0.15} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                      <XAxis
-                        dataKey="phase"
-                        tick={{ fontSize: 10, fill: '#64748b' }}
-                        interval={0}
-                        angle={-45}
-                        textAnchor="end"
-                        height={100}
-                        axisLine={{ stroke: '#e2e8f0' }}
-                        tickLine={false}
-                      />
-                      <YAxis
-                        tick={{ fontSize: 11, fill: '#64748b' }}
-                        axisLine={false}
-                        tickLine={false}
-                        tickFormatter={(value) => {
-                          const minutes = Math.floor(value / 60);
-                          const seconds = value % 60;
-                          return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-                        }}
-                        label={{ value: 'Time (minutes)', angle: -90, position: 'insideLeft', style: { textAnchor: 'middle', fill: '#64748b' } }}
-                      />
-                      <Tooltip
-                        contentStyle={{ backgroundColor: 'white', border: '1px solid #e5e7eb', borderRadius: '8px', padding: '12px' }}
-                        formatter={(value: number | undefined) => {
-                          if (value === undefined) return '';
-                          return `${value} sec`;
-                        }}
-                        labelFormatter={(label) => {
-                          const dataPoint = performanceEvolutionData.find(d => d.phase === label);
-                          return dataPoint ? dataPoint.phaseFull : label;
-                        }}
-                        cursor={{ stroke: '#f97316', strokeWidth: 2 }}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="time"
-                        stroke="#f97316"
-                        strokeWidth={3}
-                        fill="url(#colorTime)"
-                        dot={{ fill: '#f97316', r: 6 }}
-                        activeDot={{ r: 8 }}
-                        name="Translation Time"
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
+                  <BarChart data={performanceEvolutionData} label="phaseFull" series={[{ key: 'time', name: 'Translation Time' }]} height={300} format={(value) => `${Math.floor(value / 60)}:${String(value % 60).padStart(2, '0')}`} />
                 </div>
 
                 {/* Performance Timeline Table */}

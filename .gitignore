@@ -170,3 +170,6 @@ backend/uploads/*
 *.rar
 *.tar
 *.zip
+
+# Local SQLite database
+backend/data/

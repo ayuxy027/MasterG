@@ -23,21 +23,29 @@ export class SyncRAGPipelineService {
   async process(
     query: string,
     chatHistory: ChatMessage[],
-    chromaCollectionName: string,
-    grade: string = "10"
+    collectionName: string,
+    grade: string = "10",
+    options: { fileIds?: string[]; signal?: AbortSignal } = {}
   ): Promise<PipelineResult> {
+    const { signal } = options;
+    // Files picked with @ in the chat box; anything else in the field is ignored.
+    const fileIds = Array.isArray(options.fileIds)
+      ? options.fileIds.filter((id) => typeof id === "string")
+      : [];
     // LAYER 1: Classification - Decides query type AND output tokens
-    const docCount = await this.getDocumentCount(chromaCollectionName);
-    const hasDocuments = docCount > 0;
+    const hasDocuments = vectorDBService.count(collectionName) > 0;
 
     const classification = await ollamaChatService.classifyQuery(
       query,
       hasDocuments,
-      chatHistory
+      chatHistory,
+      { signal }
     );
-
-    console.log(
-      `📊 Classification: ${classification.type}, Estimated Output: ${classification.estimatedOutputTokens} tokens`
+    signal?.throwIfAborted();
+    // The model can ask for more than the context holds, which left no room for documents.
+    const estimatedOutputTokens = Math.min(
+      classification.estimatedOutputTokens,
+      RAG_CONSTANTS.MAX_OUT_MAX
     );
 
     // Handle non-RAG queries (GREETING/SIMPLE)
@@ -45,8 +53,10 @@ export class SyncRAGPipelineService {
       const simpleAnswer = await ollamaChatService.handleSimpleQuery(
         query,
         "en",
-        chatHistory
+        chatHistory,
+        { signal }
       );
+      signal?.throwIfAborted();
 
       return {
         answer: simpleAnswer,
@@ -55,7 +65,7 @@ export class SyncRAGPipelineService {
           layer: classification.type,
           inputTokens: countTokens(query),
           outputTokens: countTokens(simpleAnswer),
-          numPredict: classification.estimatedOutputTokens,
+          numPredict: estimatedOutputTokens,
           chunksRetrieved: 0,
           chunksUsed: 0,
         },
@@ -63,6 +73,8 @@ export class SyncRAGPipelineService {
     }
 
     // LAYER 2: Retrieval - Get relevant chunks
+    // The router sometimes asks for a few dozen tokens, which ends mid-sentence.
+    const outputTokens = Math.max(estimatedOutputTokens, RAG_CONSTANTS.MAX_OUT_MIN);
     const queryTokens = countTokens(query);
     const dynamicK = this.calculateDynamicK(queryTokens);
 
@@ -70,14 +82,16 @@ export class SyncRAGPipelineService {
     let sources: SourceCitation[] = [];
 
     if (hasDocuments) {
-      const queryEmbedding = await ollamaEmbeddingService.generateEmbedding(
-        query
-      );
+      const queryEmbedding = await ollamaEmbeddingService.generateEmbedding(query, {
+        signal,
+      });
+      signal?.throwIfAborted();
 
-      const searchResults = await vectorDBService.queryChunks(
+      const searchResults = vectorDBService.queryChunks(
         queryEmbedding,
         dynamicK,
-        chromaCollectionName
+        collectionName,
+        fileIds
       );
 
       if (searchResults.documents && searchResults.documents.length > 0) {
@@ -100,27 +114,24 @@ export class SyncRAGPipelineService {
       contextChunks,
       chatHistory,
       grade,
-      classification.estimatedOutputTokens
+      outputTokens
     );
 
     // Validate we have enough space for estimated output
     const availableForOutput =
       RAG_CONSTANTS.LLM_CTX - inputTokens - RAG_CONSTANTS.SAFETY_MARGIN;
     const finalOutputTokens = Math.min(
-      classification.estimatedOutputTokens,
-      availableForOutput,
-      RAG_CONSTANTS.MAX_OUT_MAX
-    );
-
-    console.log(
-      `📊 Tokens: Input=${inputTokens}, Output=${finalOutputTokens}/${classification.estimatedOutputTokens}, Available=${availableForOutput}`
+      outputTokens,
+      availableForOutput
     );
 
     // LAYER 4: Generate answer
     const result = await ollamaChatService.generateWithMaxOutput(
       prompt,
-      finalOutputTokens
+      finalOutputTokens,
+      { signal }
     );
+    signal?.throwIfAborted();
 
     return {
       answer: result.answer,
@@ -234,15 +245,9 @@ Answer this educational question clearly and thoroughly.
 ANSWER:`;
     }
 
-    const promptTokens = countTokens(basePrompt);
-
-    console.log(
-      `📊 Prompt: ${promptTokens} tokens, Context: ${chunks.length} chunks`
-    );
-
     return {
       prompt: basePrompt,
-      inputTokens: promptTokens,
+      inputTokens: countTokens(basePrompt),
     };
   }
 
@@ -259,15 +264,6 @@ ANSWER:`;
     if (grade.toLowerCase() === "grad") return "Graduate level";
 
     return "Grade 10 (High School)";
-  }
-
-  private async getDocumentCount(collectionName: string): Promise<number> {
-    try {
-      const collection = await vectorDBService.initCollection(collectionName);
-      return await collection.count();
-    } catch (error) {
-      return 0;
-    }
   }
 }
 

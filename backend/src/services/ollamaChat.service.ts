@@ -1,9 +1,13 @@
-import axios from "axios";
+import { http } from "../http/client";
 import { SUPPORTED_LANGUAGES, LanguageCode } from "../config/constants";
 import { ChatMessage, SourceCitation } from "../types";
 import { RAG_CONSTANTS } from "../config/ragConstants";
 import { countTokens } from "../utils/tokenCounter";
 import env from "../config/env";
+
+/** "hi there" starts with "hi"; "history of India" does not. */
+const startsWithWord = (text: string, word: string): boolean =>
+  text.startsWith(word) && !/^[\p{L}\p{M}\p{N}]/u.test(text.slice(word.length));
 
 export class OllamaChatService {
   private baseUrl: string;
@@ -16,7 +20,7 @@ export class OllamaChatService {
 
   async checkConnection(): Promise<boolean> {
     try {
-      const response = await axios.get(`${this.baseUrl}/api/tags`, {
+      const response = await http.get(`${this.baseUrl}/api/tags`, {
         timeout: 5001,
       });
 
@@ -32,7 +36,8 @@ export class OllamaChatService {
   async classifyQuery(
     query: string,
     hasDocuments: boolean,
-    chatHistory: ChatMessage[]
+    chatHistory: ChatMessage[],
+    options?: { signal?: AbortSignal }
   ): Promise<{
     type: "GREETING" | "SIMPLE" | "RAG";
     reason: string;
@@ -51,14 +56,14 @@ export class OllamaChatService {
     }
 
     if (queryTokens < RAG_CONSTANTS.ROUTER_THRESHOLDS.MIN_TOKENS_FOR_RAG) {
-      if (RAG_CONSTANTS.GREETINGS.some((g) => trimmed.startsWith(g))) {
+      if (RAG_CONSTANTS.GREETINGS.some((g) => startsWithWord(trimmed, g))) {
         return {
           type: "GREETING",
           reason: "Short greeting",
           estimatedOutputTokens: 30,
         };
       }
-      if (RAG_CONSTANTS.POLITE.some((p) => trimmed.startsWith(p))) {
+      if (RAG_CONSTANTS.POLITE.some((p) => startsWithWord(trimmed, p))) {
         return {
           type: "GREETING",
           reason: "Polite phrase",
@@ -115,7 +120,7 @@ OUTPUT FORMAT (JSON only, no other text):
 {"type": "GREETING|SIMPLE|RAG", "reason": "brief explanation", "outputTokens": number}`;
 
     try {
-      const response = await axios.post(
+      const response = await http.post(
         `${this.baseUrl}/api/generate`,
         {
           model: this.model,
@@ -124,9 +129,10 @@ OUTPUT FORMAT (JSON only, no other text):
           options: {
             temperature: RAG_CONSTANTS.TEMP_ROUTER,
             num_predict: 150,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
           },
         },
-        { timeout: 15001 }
+        { timeout: 15001, signal: options?.signal }
       );
 
       const rawResponse = response.data.response || "";
@@ -141,8 +147,9 @@ OUTPUT FORMAT (JSON only, no other text):
             : "RAG";
 
           // Use AI's estimated output tokens, with fallback based on query length
+          const suggested = Number(parsed.outputTokens);
           const estimatedTokens =
-            parsed.outputTokens || this.estimateOutputTokens(queryTokens, type);
+            suggested > 0 ? suggested : this.estimateOutputTokens(queryTokens, type);
 
           return {
             type: type as "GREETING" | "SIMPLE" | "RAG",
@@ -158,6 +165,7 @@ OUTPUT FORMAT (JSON only, no other text):
         estimatedOutputTokens: this.estimateOutputTokens(queryTokens, "RAG"),
       };
     } catch (error: any) {
+      options?.signal?.throwIfAborted();
       return this.fallbackClassify(query);
     }
   }
@@ -220,7 +228,8 @@ OUTPUT FORMAT (JSON only, no other text):
     chatHistory: ChatMessage[],
     question: string,
     language: LanguageCode,
-    sources: SourceCitation[]
+    sources: SourceCitation[],
+    options?: { signal?: AbortSignal }
   ): Promise<{ answer: string; reasoning?: string; thinking?: string }> {
     const languageName = SUPPORTED_LANGUAGES[language];
     const hasDocuments = documentContext && documentContext.trim().length > 0;
@@ -286,16 +295,8 @@ QUESTION: ${question}
 
 Respond in ${languageName} briefly.`;
 
-    const promptTokens = countTokens(prompt);
-
-    // DeepSeek R1 recommended settings for descriptive reasoning
-    // num_predict: 8192-16384 for long Chain of Thought explanations
-    // num_ctx: 32768 to hold both input and output
-    const numPredict = 8192; // Allow for detailed reasoning and explanations
-    const numCtx = RAG_CONSTANTS.LLM_CTX; // 32768
-
     try {
-      const response = await axios.post(
+      const response = await http.post(
         `${this.baseUrl}/api/generate`,
         {
           model: this.model,
@@ -303,12 +304,12 @@ Respond in ${languageName} briefly.`;
           stream: false,
           options: {
             temperature: RAG_CONSTANTS.TEMP_RAG,
-            num_predict: numPredict,
-            num_ctx: numCtx,
+            num_predict: RAG_CONSTANTS.MAX_OUT_MAX,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
             top_p: 0.95,
           },
         },
-        { timeout: 120000 }
+        { timeout: 120000, signal: options?.signal }
       );
 
       if (!response.data.response) {
@@ -320,6 +321,7 @@ Respond in ${languageName} briefly.`;
 
       return { answer, reasoning: thinking, thinking };
     } catch (error: any) {
+      options?.signal?.throwIfAborted();
       if (error.code === "ECONNREFUSED") {
         throw new Error("Ollama is not running. Please start Ollama service.");
       }
@@ -333,7 +335,8 @@ Respond in ${languageName} briefly.`;
   async handleSimpleQuery(
     query: string,
     language: LanguageCode,
-    chatHistory: ChatMessage[]
+    chatHistory: ChatMessage[],
+    options?: { signal?: AbortSignal }
   ): Promise<string> {
     const trimmed = query.trim().toLowerCase();
 
@@ -394,7 +397,7 @@ ${chatContext ? `Context:\n${chatContext}\n\n` : ""}User: ${query}
 Response in ${languageName}:`;
 
     try {
-      const response = await axios.post(
+      const response = await http.post(
         `${this.baseUrl}/api/generate`,
         {
           model: this.model,
@@ -403,23 +406,30 @@ Response in ${languageName}:`;
           options: {
             temperature: 0.7,
             num_predict: 150,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
           },
         },
-        { timeout: 15001 }
+        { timeout: 15001, signal: options?.signal }
       );
 
       const { answer } = this.parseDeepSeekResponse(
         response.data.response || ""
       );
       return answer;
-    } catch (error) {
+    } catch (error: any) {
+      options?.signal?.throwIfAborted();
+      // A greeting would hide that nothing can be answered.
+      if (error.code === "ECONNREFUSED") {
+        throw new Error("Ollama is not running. Please start Ollama service.");
+      }
       return "Hello! I'm here to help with your documents.";
     }
   }
 
   async generateWithMaxOutput(
     prompt: string,
-    maxOutputTokens: number
+    maxOutputTokens: number,
+    options?: { signal?: AbortSignal }
   ): Promise<{ answer: string; thinking?: string }> {
     const promptTokens = countTokens(prompt);
 
@@ -432,12 +442,8 @@ Response in ${languageName}:`;
       Math.min(maxOutputTokens, calculatedMaxTokens)
     );
 
-    console.log(
-      `🚀 Ollama Request: num_predict=${numPredict}, prompt_tokens=${promptTokens}, max_requested=${maxOutputTokens}, calculated_max=${calculatedMaxTokens}`
-    );
-
     try {
-      const response = await axios.post(
+      const response = await http.post(
         `${this.baseUrl}/api/generate`,
         {
           model: this.model,
@@ -446,17 +452,14 @@ Response in ${languageName}:`;
           options: {
             temperature: RAG_CONSTANTS.TEMP_RAG,
             num_predict: numPredict,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
             top_p: 0.95,
           },
         },
-        { timeout: 180000 }
+        { timeout: 180000, signal: options?.signal }
       );
 
       if (!response.data) {
-        console.error("❌ Ollama returned no data", {
-          status: response.status,
-          statusText: response.statusText,
-        });
         throw new Error("No data from Ollama");
       }
 
@@ -466,12 +469,6 @@ Response in ${languageName}:`;
       const thinkingText = response.data.thinking?.trim() || "";
 
       if (!responseText && !thinkingText) {
-        console.error(
-          "❌ Ollama response missing both 'response' and 'thinking' fields",
-          {
-            data: response.data,
-          }
-        );
         throw new Error(
           "No content from Ollama - both response and thinking fields are empty"
         );
@@ -479,20 +476,10 @@ Response in ${languageName}:`;
 
       // If response is empty but we have thinking, use the thinking content
       const fullResponse = responseText || thinkingText;
-      const { answer, thinking } = this.parseDeepSeekResponse(fullResponse);
-
-      console.log(
-        `✅ Ollama Response: generated ${countTokens(answer)} tokens`
-      );
-
-      return { answer, thinking };
+      return this.parseDeepSeekResponse(fullResponse);
     } catch (error: any) {
-      console.error("❌ Ollama generateWithMaxOutput error:", {
-        message: error.message,
-        code: error.code,
-        response: error.response?.data,
-        status: error.response?.status,
-      });
+      options?.signal?.throwIfAborted();
+      console.error("Ollama generateWithMaxOutput error:", error.message);
 
       if (error.code === "ECONNREFUSED") {
         throw new Error("Ollama is not running. Please start Ollama service.");
@@ -519,14 +506,17 @@ Response in ${languageName}:`;
     return { answer: response.trim() };
   }
 
-  async extractKeywords(query: string): Promise<string[]> {
+  async extractKeywords(
+    query: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<string[]> {
     try {
       const prompt = `Extract keywords from: "${query}"
 Return comma-separated list (3-5 words max). If none, return "NONE".
 
 Keywords:`;
 
-      const response = await axios.post(
+      const response = await http.post(
         `${this.baseUrl}/api/generate`,
         {
           model: this.model,
@@ -535,9 +525,10 @@ Keywords:`;
           options: {
             temperature: 0.1,
             num_predict: 50,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
           },
         },
-        { timeout: 15001 }
+        { timeout: 15001, signal: options?.signal }
       );
 
       const extractedText = response.data.response?.trim() || "NONE";
@@ -551,6 +542,7 @@ Keywords:`;
         .map((k: string) => k.trim().toLowerCase())
         .filter((k: string) => k.length > 0);
     } catch (error: any) {
+      options?.signal?.throwIfAborted();
       return [];
     }
   }
@@ -568,7 +560,7 @@ Keywords:`;
     if (/^(.)\1+$/.test(trimmed)) return true;
 
     // Only symbols or numbers
-    if (/^[^a-zA-Z]+$/.test(trimmed)) return true;
+    if (/^[^\p{L}]+$/u.test(trimmed)) return true;
 
     // Random keyboard mashing - but be more lenient
     // Only flag if there are VERY long consonant clusters (6+)
@@ -577,7 +569,8 @@ Keywords:`;
 
     // Very low vowel ratio - only for short strings
     // Long queries (like educational ones) can have technical terms with low vowel ratio
-    if (trimmed.length <= 10) {
+    // English only: other scripts have none of these vowels.
+    if (trimmed.length <= 10 && /^[\x00-\x7f]+$/.test(trimmed)) {
       const vowels = trimmed.match(/[aeiou]/gi);
       const vowelRatio = vowels ? vowels.length / trimmed.length : 0;
       if (vowelRatio < 0.1) return true;
@@ -588,58 +581,10 @@ Keywords:`;
       /^[qwerty]{5,}$/i, // keyboard row
       /^[asdfgh]{5,}$/i, // keyboard row
       /^[zxcvbn]{5,}$/i, // keyboard row
-      /^[a-z]{2,3}\1+$/i, // repeated pattern like "asdasdasd"
+      /^([a-z]{2,3})\1+$/i, // repeated pattern like "asdasdasd"
     ];
 
-    if (gibberishPatterns.some((pattern) => pattern.test(trimmed))) {
-      return true;
-    }
-
-    // If query contains common educational words, it's definitely not gibberish
-    const educationalKeywords = [
-      "explain",
-      "what",
-      "how",
-      "why",
-      "when",
-      "where",
-      "who",
-      "define",
-      "describe",
-      "analyze",
-      "compare",
-      "calculate",
-      "solve",
-      "understand",
-      "learn",
-      "study",
-      "teach",
-      "tell",
-      "show",
-      "demonstrate",
-      "elaborate",
-      "detail",
-      "discuss",
-    ];
-
-    const lowerQuery = trimmed.toLowerCase();
-    if (educationalKeywords.some((keyword) => lowerQuery.includes(keyword))) {
-      return false;
-    }
-
-    // If it has proper sentence structure (words separated by spaces), likely valid
-    const words = trimmed.split(/\s+/);
-    if (words.length >= 3) {
-      // Check if at least 50% of words have reasonable length
-      const reasonableWords = words.filter(
-        (w) => w.length >= 2 && w.length <= 20
-      );
-      if (reasonableWords.length >= words.length * 0.5) {
-        return false;
-      }
-    }
-
-    return false;
+    return gibberishPatterns.some((pattern) => pattern.test(trimmed));
   }
 }
 

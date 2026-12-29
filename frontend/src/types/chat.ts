@@ -1,10 +1,5 @@
 // Chat API Types - matching backend response structures
 
-export interface ChatSettings {
-  language: string;
-  grade: string;
-}
-
 export interface SourceCitation {
   pdfName: string;
   pageNo: number;
@@ -13,17 +8,10 @@ export interface SourceCitation {
 }
 
 export interface QueryMetadata {
-  layer: "LAYER1-GROQ-FAST" | "LAYER3-GEMINI" | "LAYER3-GEMINI-STREAM";
+  layer: string;
   reasoning: string;
   responseTimeMs: number;
   messageCount: number;
-}
-
-export interface QueryResponse {
-  success: boolean;
-  answer: string;
-  sources: SourceCitation[];
-  metadata: QueryMetadata;
 }
 
 export interface ChatMessage {
@@ -39,7 +27,7 @@ export interface ChatMessage {
 export interface ChatSession {
   userId: string;
   sessionId: string;
-  chromaCollectionName: string;
+  collectionName: string;
   messages: ChatMessage[];
   language?: string;
   grade?: string;
@@ -63,27 +51,9 @@ export interface UploadResponse {
   fileName: string;
   userId: string;
   sessionId: string;
-  chromaCollectionName: string;
+  collectionName: string;
   pagesProcessed: number;
   language: string;
-}
-
-export interface UploadedDocument {
-  fileId: string;
-  fileName: string;
-  userId: string;
-  sessionId: string;
-  language: string;
-  pages: Array<{
-    pageNumber: number;
-    pageContent: string;
-  }>;
-  createdAt: Date;
-}
-
-export interface BrowseResponse {
-  success: boolean;
-  documents: UploadedDocument[];
 }
 
 export interface FileListItem {
@@ -107,6 +77,7 @@ export interface MessageUI {
   streamingLayer?: string;
   translatedContent?: string;
   translatedLanguage?: string;
+  translationError?: string;
   isTranslating?: boolean;
   thinking?: string;
 }
@@ -134,4 +105,3 @@ export interface MentionedFile {
   fileId: string;
   fileName: string;
 }
-

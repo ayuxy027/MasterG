@@ -236,7 +236,6 @@ const DocumentTree: React.FC<DocumentTreeProps> = ({
                                 node={node}
                                 depth={0}
                                 nodePath={[]}
-                                documentName={document.fileName}
                                 onStudy={handleStudyNode}
                                 optimizingNodeId={optimizingNodeId}
                             />

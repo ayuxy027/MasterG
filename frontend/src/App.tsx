@@ -1,4 +1,4 @@
-import { Routes, Route, useLocation } from 'react-router-dom';
+import { Navigate, Routes, Route, useLocation } from 'react-router-dom';
 import { useEffect, lazy, Suspense } from 'react';
 import { track } from '@vercel/analytics';
 import Layout from "./components/Layout";
@@ -30,8 +30,9 @@ const RouteFallback = () => (
   </div>
 );
 
-const wrap = (children: React.ReactNode) => (
-  <ErrorBoundary>{children}</ErrorBoundary>
+// Keyed by path so one route's error screen doesn't carry over to the next on client-side navigation.
+const wrap = (path: string, children: React.ReactNode) => (
+  <ErrorBoundary key={path}>{children}</ErrorBoundary>
 );
 
 const App = () => {
@@ -40,15 +41,16 @@ const App = () => {
       <RouteChangeTracker />
       <Suspense fallback={<RouteFallback />}>
         <Routes>
-          <Route path="/" element={wrap(<Layout><Landing /></Layout>)} />
-          <Route path="/chat" element={wrap(<Layout><AIChatPage /></Layout>)} />
-          <Route path="/lmr" element={wrap(<Layout><LMRPage /></Layout>)} />
-          <Route path="/posters" element={wrap(<Layout><PostersPage /></Layout>)} />
-          <Route path="/board" element={wrap(<Layout><BoardPage /></Layout>)} />
-          <Route path="/stitch" element={wrap(<Layout><StitchPage /></Layout>)} />
-          <Route path="/playground" element={wrap(<Layout><PlaygroundPage /></Layout>)} />
-          <Route path="/benchmarks" element={wrap(<Layout><BenchmarksPage /></Layout>)} />
-          <Route path="/pitch" element={wrap(<PitchPage />)} />
+          <Route path="/" element={wrap("/", <Layout><Landing /></Layout>)} />
+          <Route path="/chat" element={wrap("/chat", <Layout><AIChatPage /></Layout>)} />
+          <Route path="/lmr" element={wrap("/lmr", <Layout><LMRPage /></Layout>)} />
+          <Route path="/posters" element={wrap("/posters", <Layout><PostersPage /></Layout>)} />
+          <Route path="/board" element={wrap("/board", <Layout><BoardPage /></Layout>)} />
+          <Route path="/stitch" element={wrap("/stitch", <Layout><StitchPage /></Layout>)} />
+          <Route path="/playground" element={wrap("/playground", <Layout><PlaygroundPage /></Layout>)} />
+          <Route path="/benchmarks" element={wrap("/benchmarks", <Layout><BenchmarksPage /></Layout>)} />
+          <Route path="/pitch" element={wrap("/pitch", <PitchPage />)} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>
     </>

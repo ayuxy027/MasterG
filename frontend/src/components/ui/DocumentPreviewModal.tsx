@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { ViewerRouter, getViewerTypeFromExtension, type ViewerType } from "../viewers";
 import { API_BASE_URL } from "../../config/api";
 
@@ -22,34 +22,12 @@ const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   mimeType,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [textContent, setTextContent] = useState<string | undefined>();
 
   const fileUrl = `${API_BASE_URL}/api/files/${fileId}?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(sessionId)}`;
 
   const viewerType: ViewerType = mimeType
     ? getViewerTypeFromMime(mimeType)
     : getViewerTypeFromExtension(fileName);
-
-  useEffect(() => {
-    if (!isOpen || viewerType !== 'text') return;
-    const controller = new AbortController();
-    (async () => {
-      try {
-        const response = await fetch(
-          `${API_BASE_URL}/api/files/${fileId}/content?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(sessionId)}`,
-          { signal: controller.signal }
-        );
-        if (response.ok) {
-          const data = await response.json();
-          if (!controller.signal.aborted) setTextContent(data.content);
-        }
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        console.error('Failed to fetch text content:', error);
-      }
-    })();
-    return () => controller.abort();
-  }, [isOpen, viewerType, fileId, userId, sessionId]);
 
   const getFileIcon = () => {
     const icons: Record<ViewerType, React.ReactNode> = {
@@ -158,7 +136,6 @@ const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
             url={fileUrl}
             fileName={fileName}
             fileType={viewerType}
-            textContent={textContent}
           />
         </div>
 
