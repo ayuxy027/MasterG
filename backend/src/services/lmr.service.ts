@@ -1064,7 +1064,6 @@ Each topic MUST have:
 
 NO EMOJIS | Generate ${topicCount} topics`,
         jsonTemplate: `[
-<<<<<<< HEAD
   {
     "topic": "Main Topic Name 1",
     "keyPoints": [
