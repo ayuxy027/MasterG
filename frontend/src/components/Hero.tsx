@@ -75,7 +75,7 @@ const Herobox = () => {
                                 ))}
                             </div>
                             <p className="text-xs sm:text-sm text-gray-600 font-medium">
-                                and 500+ more Users!
+                                Built for students and teachers
                             </p>
                         </div>
                         <h3 className="text-base sm:text-lg font-semibold text-gray-800 leading-relaxed mb-2 sm:mb-3">
@@ -133,11 +133,11 @@ const Landing = () => {
                             <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4 md:w-5 md:h-5" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                                 <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456zM16.894 20.567L16.5 21.75l-.394-1.183a2.25 2.25 0 00-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 001.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 001.423 1.423l1.183.394-1.183.394a2.25 2.25 0 00-1.423 1.423z" />
                             </svg>
-                            <span className="text-[10px] sm:text-xs md:text-sm">MasterG won first place at Techfest IIT B</span>
+                            <span className="text-[10px] sm:text-xs md:text-sm">One lesson, 21 languages</span>
                         </span>
 
                         <h1 className="text-2xl sm:text-3xl md:text-5xl lg:text-7xl tracking-tight font-semibold text-orange-400 mb-2 px-2">
-                            Your Personlised  <br className="hidden sm:block" />
+                            Your Personalised  <br className="hidden sm:block" />
                             <span className="inline-flex items-center align-middle flex-wrap justify-center gap-1 sm:gap-2 md:gap-3">
                                 <span className="inline-flex items-center justify-center border-2 border-orange-400 rounded-full px-2 py-1 sm:px-3 sm:py-1.5 md:px-4 md:py-2 lg:px-6 lg:py-3 transform -rotate-6 origin-center mr-1 sm:mr-2 md:mr-3">
                                     <svg className="text-orange-400 w-6 h-6 sm:w-7 sm:h-7 md:w-8 md:h-8 lg:w-10 lg:h-10" fill="none" stroke="currentColor" strokeWidth="1.5" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
@@ -182,7 +182,7 @@ const Landing = () => {
                         </h1>
 
                         <p className="text-gray-800 text-xs sm:text-sm md:text-lg lg:text-xl max-w-[90%] sm:max-w-[85%] md:max-w-[80%] mt-3 sm:mt-4 mx-auto px-4 sm:px-6 md:px-10 mb-6 sm:mb-8 leading-relaxed">
-                            Experience best in class Modern, lightweight, and AI enabled Learning Experience with MasterG.
+                            Write a lesson once and teach it in 21 languages. Chat with your notes, revise faster and plan on a whiteboard.
                         </p>
 
                         {/* Buttons */}

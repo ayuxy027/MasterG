@@ -5,6 +5,10 @@ import { BrowserRouter } from 'react-router-dom'
 import { Analytics } from '@vercel/analytics/react'
 import './index.css'
 import App from './App.tsx'
+import { HOSTED } from './config/api'
+
+// Posters need a local image model, which the public demo does not have.
+if (HOSTED) document.head.insertAdjacentHTML('beforeend', '<style>a[href="/posters"]{display:none!important}</style>')
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

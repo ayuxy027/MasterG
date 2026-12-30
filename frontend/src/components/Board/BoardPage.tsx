@@ -1,4 +1,5 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
+import { HOSTED } from '../../config/api';
 import { FileText, ListChecks, Brain, BookOpen, Languages, ChevronDown, X } from 'lucide-react';
 import { DottedBackground, CanvasDock, StickyNote } from './index';
 import { getToolById, Point, DrawingPath } from './tools';
@@ -1191,7 +1192,7 @@ const BoardPage: React.FC = () => {
             <div className={`w-2 h-2 rounded-full animate-pulse ${ollamaStatus.connected ? 'bg-green-500' : 'bg-red-500'
               }`} />
             <span className="text-xs font-medium">
-              {ollamaStatus.connected ? `Ollama: ${ollamaStatus.model || 'Connected'}` : 'Ollama: Offline'}
+              {HOSTED ? (ollamaStatus.connected ? 'AI ready' : 'AI offline') : ollamaStatus.connected ? `Ollama: ${ollamaStatus.model || 'Connected'}` : 'Ollama: Offline'}
             </span>
             {isGenerating && (
               <svg className="w-4 h-4 animate-spin" fill="none" stroke="currentColor" viewBox="0 0 24 24">

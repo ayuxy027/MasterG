@@ -11,6 +11,10 @@ import LMRApi, {
   LMRQuiz,
   LMRRecallNote,
 } from "../../services/lmrApi";
+import { getUserId } from "../../services/chatApi";
+
+// One id per browser, so visitors do not see each other's uploads.
+const USER_ID = getUserId();
 
 const LMRPage: React.FC = () => {
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
@@ -72,8 +76,7 @@ const LMRPage: React.FC = () => {
 
       const response = await LMRApi.uploadDocument(
         file,
-        "lmr-user",
-        "lmr-session"
+        USER_ID
       );
       if (documentRequestId !== documentRequestIdRef.current) return;
       setFileId(response.fileId);
@@ -500,8 +503,7 @@ const LMRPage: React.FC = () => {
               {/* History */}
               <LMRHistoryComponent
                 key={historyRefreshKey}
-                userId="lmr-user"
-                sessionId="lmr-session"
+                userId={USER_ID}
                 onSelectFile={handleSelectHistory}
                 onDeleteFile={(deletedFileId) => {
                   if (deletedFileId === fileId) {

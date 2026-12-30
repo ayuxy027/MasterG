@@ -2,9 +2,9 @@
 Welcome to **MasterG** 📚
 
 ## Project Overview  
-**MasterG** is a lightweight, multilingual AI-powered educational platform that generates curriculum-aligned content in 22+ Indian languages. Designed to work **100% offline** with **no reliance on cloud services**, MasterG runs efficiently on low-resource devices (4-8GB RAM) without requiring internet connectivity.
+**MasterG** is a lightweight, multilingual AI-powered educational platform that writes lessons and translates them into 20 Indian languages. It runs **100% offline** on low-resource devices (4-8GB RAM), and an optional cloud mode writes lessons in seconds.
 
-**🏆 MasterG Won First Place at Eduthon Techfest IIT B 29th Edition 🎉**
+**Live demo on AWS:** [masterg.thatayush.com](https://masterg.thatayush.com). The demo uses Groq to write; translation and document search run on the server.
 
 ## Tech Stack  
 
@@ -38,11 +38,11 @@ Welcome to **MasterG** 📚
 - **Tesseract.js** (Local OCR)  
 
 ## Features  
-- **AI Whiteboard (AI-Board)** 📝 - Canvas-based drawing with AI-powered card operations  
+- **AI Whiteboard** 📝 - Generates topic cards, then summarises them, makes flashcards or a mind map, and translates notes
 - **AI Chat Interface** 💬 - Document upload with RAG-powered multilingual chat  
-- **Learning Material Resource (LMR)** 📚 - Generate summaries, quizzes, and revision notes  
+- **Last Minute Revision (LMR)** 📚 - Turns a document into a summary, questions, a quiz and recall notes, in your language
 - **Educational Poster Generation** 🖼️ - Culturally relevant educational posters  
-- **Offline Content Generator (Stitch)** 🌎 - Real-time multilingual content generation  
+- **Stitch** 🌎 - Writes a lesson, translates it as you watch, and redoes only the sentences you change. Runs offline or in the cloud
 - **Mobile Application** 📱 - Cross-platform offline-capable mobile app  
 
 ## Setup and Installation  

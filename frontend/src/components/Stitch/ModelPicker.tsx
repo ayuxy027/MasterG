@@ -1,4 +1,5 @@
 import { Cloud, Laptop } from "lucide-react";
+import { HOSTED } from "../../config/api";
 import type { ModelMode } from "../../services/stitchApi";
 import type { StitchState, StitchStore } from "./stitchStore";
 
@@ -54,7 +55,7 @@ function describe({ mode, status, serverError }: StitchState): { tone: Tone; tex
 }
 
 const PLACES: { mode: ModelMode; label: string; Icon: typeof Cloud }[] = [
-  { mode: "local", label: "This computer", Icon: Laptop },
+  ...(HOSTED ? [] : [{ mode: "local" as const, label: "This computer", Icon: Laptop }]),
   { mode: "cloud", label: "Cloud", Icon: Cloud },
 ];
 
@@ -64,7 +65,7 @@ export default function ModelPicker({ store, state }: { store: StitchStore; stat
 
   return (
     <div>
-      <div role="radiogroup" aria-label="Where the models run" className="grid grid-cols-2 gap-1 p-1 bg-gray-100 rounded-lg">
+      <div role="radiogroup" aria-label="Where the models run" className="grid grid-flow-col auto-cols-fr gap-1 p-1 bg-gray-100 rounded-lg">
         {PLACES.map(({ mode, label, Icon }) => (
           <button
             key={mode}
