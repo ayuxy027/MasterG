@@ -11,6 +11,9 @@ import { getOrCreateUserId } from '../../utils/identity';
 import { useNLLBStatus } from '../../hooks/useNLLBStatus';
 import { useToast } from '../../hooks/useToast';
 import { ToastContainer } from '../ui/Toast';
+import { createAutosaver } from '../../utils/autosaver';
+import { createFrameBatcher } from '../../utils/frameBatcher';
+import { buildBoardPayload, BoardPayload } from './boardPayload';
 
 
 interface CardState extends CardData {
@@ -130,18 +133,61 @@ const BoardPage: React.FC = () => {
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
-  const autoSaveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const thinkingModalTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // Id of a board that has not been saved yet.
+  const draftSessionIdRef = useRef<string | null>(null);
+  // The board on screen, for saves that finish after the user has moved on.
+  const activeSessionIdRef = useRef<string | null>(null);
+  const loadRequestIdRef = useRef(0);
+  const noteAbortRefs = useRef<Set<AbortController>>(new Set());
+  const thinkingModalTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiAbortControllerRef = useRef<AbortController | null>(null);
   const { status: nllbStatus } = useNLLBStatus();
   const { toasts, show: showToast, dismiss: dismissToast } = useToast();
   const [generatingNoteIds, setGeneratingNoteIds] = useState<Set<string>>(new Set());
 
+  const [saver] = useState(() =>
+    createAutosaver<BoardPayload>(async (sessionId, payload) => {
+      setIsSaving(true);
+      try {
+        await boardSessionApi.saveSession(userId, sessionId, payload);
+        if (draftSessionIdRef.current === sessionId) {
+          draftSessionIdRef.current = null;
+          activeSessionIdRef.current = sessionId;
+          setCurrentSessionId(sessionId);
+        }
+        if (activeSessionIdRef.current === sessionId) setLastSaved(new Date());
+      } catch (error) {
+        showToast(`Could not save the board: ${error instanceof Error ? error.message : 'unknown error'}`, 'error');
+        throw error;
+      } finally {
+        setIsSaving(false);
+      }
+    }, 3000)
+  );
+
+  const cancelNoteGenerations = useCallback(() => {
+    noteAbortRefs.current.forEach(controller => controller.abort());
+    noteAbortRefs.current.clear();
+  }, []);
+
   useEffect(() => () => {
     if (thinkingModalTimeoutRef.current) clearTimeout(thinkingModalTimeoutRef.current);
     aiAbortControllerRef.current?.abort();
     translateAbortRef.current?.abort();
-  }, []);
+    cancelNoteGenerations();
+    saver.flush();
+  }, [saver, cancelNoteGenerations]);
+
+  // Closing the tab unmounts nothing: send what is waiting and ask before it goes.
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!saver.unsaved()) return;
+      saver.flush();
+      event.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [saver]);
 
   useEffect(() => {
     const reset = () => {
@@ -156,13 +202,14 @@ const BoardPage: React.FC = () => {
 
 
   useEffect(() => {
-    // Initial check
-    checkOllamaStatus().then(setOllamaStatus);
+    // An unchanged status keeps the old object, so the poll does not re-render.
+    const check = () => checkOllamaStatus().then(next => setOllamaStatus(prev =>
+      prev.connected === next.connected && prev.model === next.model ? prev : next
+    ));
 
-    // Poll every 10 seconds
-    const interval = setInterval(() => {
-      checkOllamaStatus().then(setOllamaStatus);
-    }, 10000);
+    // Initial check, then poll every 10 seconds
+    check();
+    const interval = setInterval(check, 10000);
 
     return () => clearInterval(interval);
   }, []);
@@ -231,6 +278,12 @@ const BoardPage: React.FC = () => {
   }, [zoom]);
 
 
+  const redrawCanvasRef = useRef(redrawCanvas);
+  useEffect(() => {
+    redrawCanvasRef.current = redrawCanvas;
+  }, [redrawCanvas]);
+
+  // Setting width or height reallocates the bitmap, so only do it on resize.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -238,13 +291,13 @@ const BoardPage: React.FC = () => {
     const handleResize = () => {
       canvas.width = window.innerWidth;
       canvas.height = window.innerHeight;
-      redrawCanvas();
+      redrawCanvasRef.current();
     };
 
     handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [redrawCanvas]);
+  }, []);
 
   // Single efficient redraw effect
   useEffect(() => {
@@ -521,20 +574,22 @@ const BoardPage: React.FC = () => {
       });
     };
 
+    const thinkingFrames = createFrameBatcher<string>((texts) => {
+      if (!controller.signal.aborted) setThinkingText(texts[texts.length - 1]);
+    });
+
     try {
       const newCards = await generateCards(
         prompt,
         count,
-        (thinking) => {
-          if (controller.signal.aborted) return;
-          setThinkingText(thinking);
-        },
+        thinkingFrames.push,
         (streamingCards) => {
           if (controller.signal.aborted) return;
           updateStickyNotesFromCards(streamingCards);
         },
         controller.signal
       );
+      thinkingFrames.flush();
 
       if (!controller.signal.aborted) {
         updateStickyNotesFromCards(newCards);
@@ -548,6 +603,7 @@ const BoardPage: React.FC = () => {
       const message = error instanceof Error ? error.message : "Failed to generate";
       showToast(`Generation failed: ${message}`, 'error');
     } finally {
+      thinkingFrames.flush();
       if (aiAbortControllerRef.current === controller) {
         aiAbortControllerRef.current = null;
       }
@@ -681,6 +737,10 @@ const BoardPage: React.FC = () => {
       });
     };
 
+    const thinkingFrames = createFrameBatcher<string>((texts) => {
+      if (!controller.signal.aborted) setThinkingText(texts[texts.length - 1]);
+    });
+
     try {
       // Get content from sticky notes or cards
       let contents: string[] = [];
@@ -703,12 +763,10 @@ const BoardPage: React.FC = () => {
             updateActionResult(partialData.content);
           }
         },
-        (thinking) => {
-          if (controller.signal.aborted) return;
-          setThinkingText(thinking);
-        },
+        thinkingFrames.push,
         controller.signal
       );
+      thinkingFrames.flush();
 
       if (!result.success) {
         console.error('Action failed:', result.message);
@@ -729,6 +787,7 @@ const BoardPage: React.FC = () => {
       if (error instanceof DOMException && error.name === "AbortError") return;
       console.error('Failed to perform card action:', error);
     } finally {
+      thinkingFrames.flush();
       if (aiAbortControllerRef.current === controller) {
         aiAbortControllerRef.current = null;
       }
@@ -798,8 +857,10 @@ const BoardPage: React.FC = () => {
 
   const handleGenerateForNote = useCallback(async (noteId: string, prompt: string) => {
     setGeneratingNoteIds(prev => new Set(prev).add(noteId));
+    const controller = new AbortController();
+    noteAbortRefs.current.add(controller);
     try {
-      const cards = await generateCards(prompt, 1);
+      const cards = await generateCards(prompt, 1, undefined, undefined, controller.signal);
       const card = cards[0];
       if (!card) throw new Error('No content generated');
       setStickyNotes(prev => prev.map(note =>
@@ -809,9 +870,11 @@ const BoardPage: React.FC = () => {
       ));
       showToast('Note generated', 'success');
     } catch (error) {
+      if (controller.signal.aborted) return;
       const message = error instanceof Error ? error.message : 'Generation failed';
       showToast(`Generation failed: ${message}`, 'error');
     } finally {
+      noteAbortRefs.current.delete(controller);
       setGeneratingNoteIds(prev => {
         const next = new Set(prev);
         next.delete(noteId);
@@ -842,104 +905,61 @@ const BoardPage: React.FC = () => {
   }, []);
 
 
-  const handleSaveBoardWithId = useCallback(async (sessionId: string) => {
-    setIsSaving(true);
-    try {
-      await boardSessionApi.saveSession(userId, sessionId, {
-        drawingPaths: drawingPaths.map(path => ({
-          points: path.points,
-          color: path.color,
-          strokeWidth: path.strokeWidth,
-          tool: path.tool,
-        })),
-        cards: cards.map(card => ({
-          id: card.id,
-          title: card.title,
-          content: card.content,
-          x: card.x,
-          y: card.y,
-          width: card.width,
-          height: card.height,
-        })),
-        stickyNotes: stickyNotes.map(note => ({
-          id: note.id,
-          x: note.x,
-          y: note.y,
-          text: note.text,
-          color: note.color,
-          width: note.width,
-          height: note.height,
-          enableMarkdown: note.enableMarkdown,
-          ruled: note.ruled,
-          fontSize: note.fontSize,
-          fontFamily: note.fontFamily,
-          isBold: note.isBold,
-          isItalic: note.isItalic,
-          isUnderline: note.isUnderline,
-        })),
-        viewOffset,
-        zoom,
-      });
-      setLastSaved(new Date());
-      setCurrentSessionId(sessionId);
-    } catch (error) {
-      console.error('Failed to save board:', error);
-    } finally {
-      setIsSaving(false);
-    }
-  }, [userId, drawingPaths, cards, stickyNotes, viewOffset, zoom]);
+  const createBoardId = () => `board_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
 
   const handleSaveBoard = useCallback(async () => {
-    if (!currentSessionId) {
-      // Create new session ID
-      const newSessionId = `board_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
-      setCurrentSessionId(newSessionId);
-      await handleSaveBoardWithId(newSessionId);
-    } else {
-      await handleSaveBoardWithId(currentSessionId);
+    const sessionId = currentSessionId ?? (draftSessionIdRef.current ??= createBoardId());
+    try {
+      await saver.saveNow(sessionId, buildBoardPayload({ drawingPaths, cards, stickyNotes, viewOffset, zoom }));
+    } catch (error) {
+      console.error('Failed to save board:', error);
     }
-  }, [currentSessionId, handleSaveBoardWithId]);
+  }, [currentSessionId, saver, drawingPaths, cards, stickyNotes, viewOffset, zoom]);
+
+  const cancelTranslation = useCallback(() => {
+    translateRequestIdRef.current += 1;
+    translateAbortRef.current?.abort();
+    translateAbortRef.current = null;
+    setIsTranslating(false);
+  }, []);
 
   const handleLoadBoard = useCallback(async (sessionId: string) => {
     aiAbortControllerRef.current?.abort();
     aiAbortControllerRef.current = null;
+    cancelNoteGenerations();
+    cancelTranslation();
     setIsGenerating(false);
     setIsPerformingAction(false);
+    const requestId = ++loadRequestIdRef.current;
 
     try {
+      await saver.flush();
       const session = await boardSessionApi.getSession(userId, sessionId);
+      if (requestId !== loadRequestIdRef.current) return;
       if (session) {
+        // Empty lists must replace the previous board too, or autosave would
+        // copy its content into this one.
+        const loaded = {
+          drawingPaths: session.drawingPaths ?? [],
+          cards: (session.cards ?? []).map(card => ({ ...card, isSelected: false })),
+          stickyNotes: session.stickyNotes ?? [],
+          viewOffset: session.viewOffset ?? { x: 0, y: 0 },
+          zoom: session.zoom || 1,
+        };
+        saver.flush();
+        saver.markSaved(sessionId, buildBoardPayload(loaded));
+        undoStackRef.current = [];
+        draftSessionIdRef.current = null;
+        activeSessionIdRef.current = sessionId;
 
-        if (session.drawingPaths && session.drawingPaths.length > 0) {
-          setDrawingPaths(session.drawingPaths.map(path => ({
-            points: path.points,
-            color: path.color,
-            strokeWidth: path.strokeWidth,
-            tool: path.tool,
-          })));
-        }
-
-        // Restore cards
-        if (session.cards && session.cards.length > 0) {
-          setCards(session.cards.map(card => ({
-            ...card,
-            isSelected: false,
-          })));
-        }
-
-        // Restore sticky notes
-        if (session.stickyNotes && session.stickyNotes.length > 0) {
-          setStickyNotes(session.stickyNotes);
-        }
-
-        // Restore view state
-        if (session.viewOffset) {
-          setViewOffset(session.viewOffset);
-        }
-        if (session.zoom) {
-          setZoom(session.zoom);
-        }
-
+        setDrawingPaths(loaded.drawingPaths);
+        setCards(loaded.cards);
+        setStickyNotes(loaded.stickyNotes);
+        setSelectedCardIds(new Set());
+        setSelectedStickyNoteIds(new Set());
+        setViewOffset(loaded.viewOffset);
+        setZoom(loaded.zoom);
+        setLastSaved(null);
         setCurrentSessionId(sessionId);
       } else {
         console.warn('No session data found for:', sessionId);
@@ -947,7 +967,7 @@ const BoardPage: React.FC = () => {
     } catch (error) {
       console.error('Failed to load board:', error);
     }
-  }, [userId]);
+  }, [userId, saver, cancelNoteGenerations, cancelTranslation]);
 
   const hasAutoLoadedRef = useRef(false);
   useEffect(() => {
@@ -962,6 +982,12 @@ const BoardPage: React.FC = () => {
   }, [userId, handleLoadBoard]);
 
   const handleNewBoard = useCallback(() => {
+    saver.flush();
+    loadRequestIdRef.current += 1;
+    draftSessionIdRef.current = null;
+    activeSessionIdRef.current = null;
+    cancelNoteGenerations();
+    cancelTranslation();
     aiAbortControllerRef.current?.abort();
     aiAbortControllerRef.current = null;
     setIsGenerating(false);
@@ -978,31 +1004,24 @@ const BoardPage: React.FC = () => {
     setZoom(1);
     setCurrentSessionId(null);
     setLastSaved(null);
-  }, []);
+  }, [saver, cancelNoteGenerations, cancelTranslation]);
 
   useEffect(() => {
-    if (autoSaveTimeoutRef.current) clearTimeout(autoSaveTimeoutRef.current);
-
-    if (isGenerating || isPerformingAction) return;
     const hasContent = drawingPaths.length > 0 || cards.length > 0 || stickyNotes.length > 0;
-    if (!hasContent) return;
+    if (!hasContent) {
+      saver.cancel();
+      return;
+    }
 
-    autoSaveTimeoutRef.current = setTimeout(() => {
-      if (currentSessionId) {
-        handleSaveBoardWithId(currentSessionId);
-      } else {
-        const newSessionId = `board_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
-        setCurrentSessionId(newSessionId);
-        handleSaveBoardWithId(newSessionId);
-      }
-    }, 3000);
-
-    return () => {
-      if (autoSaveTimeoutRef.current) {
-        clearTimeout(autoSaveTimeoutRef.current);
-      }
-    };
-  }, [drawingPaths, cards, stickyNotes, viewOffset, zoom, currentSessionId, isGenerating, isPerformingAction, handleSaveBoardWithId]);
+    const sessionId = currentSessionId ?? (draftSessionIdRef.current ??= createBoardId());
+    activeSessionIdRef.current = sessionId;
+    saver.schedule(
+      sessionId,
+      buildBoardPayload({ drawingPaths, cards, stickyNotes, viewOffset, zoom }),
+      // Wait for AI output to finish, but keep the work if the user leaves.
+      { hold: isGenerating || isPerformingAction }
+    );
+  }, [drawingPaths, cards, stickyNotes, viewOffset, zoom, currentSessionId, isGenerating, isPerformingAction, saver]);
 
 
   const translateRequestIdRef = useRef(0);
@@ -1027,22 +1046,14 @@ const BoardPage: React.FC = () => {
     for (const note of selectedNotes) {
       if (requestId !== translateRequestIdRef.current || controller.signal.aborted) return;
       try {
-        const result = await stitchAPI.translateContent({
-          text: note.text,
-          sourceLanguage: 'en',
-          targetLanguage: targetLanguageCode,
-          signal: controller.signal,
-        });
+        const translated = await stitchAPI.translateText(note.text, targetLanguageCode, { signal: controller.signal });
 
         if (requestId !== translateRequestIdRef.current) return;
-        if (result.success && result.translated) {
-          successCount++;
+        successCount++;
           setStickyNotes(prev => prev.map(n =>
-            n.id === note.id ? { ...n, text: result.translated! } : n
+            // What was typed meanwhile is worth more than the translation.
+            n.id === note.id && n.text === note.text ? { ...n, text: translated } : n
           ));
-        } else {
-          failureCount++;
-        }
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
         failureCount++;
@@ -1474,6 +1485,7 @@ const BoardPage: React.FC = () => {
         onDeleteBoard={(sessionId) => {
           // If deleted session was current, create new board
           if (currentSessionId === sessionId) {
+            saver.cancel(); // a pending save would recreate the deleted board
             handleNewBoard();
           }
         }}

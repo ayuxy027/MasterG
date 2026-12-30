@@ -1,5 +1,4 @@
 import type {
-  QueryResponse,
   ChatSession,
   SessionListItem,
   UploadResponse,
@@ -7,12 +6,14 @@ import type {
   StreamChunk,
 } from "../types/chat";
 import { API_BASE_URL } from "../config/api";
+import { readSSE } from "../utils/sse";
 import { getOrCreateUserId, generateSessionId as makeSessionId } from "../utils/identity";
 
 interface ServerSession {
   sessionId: string;
   chatName?: string;
-  messages?: { content: string }[];
+  messageCount?: number;
+  lastMessage?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -46,51 +47,6 @@ export class ChatApiError extends Error {
 // API Client functions
 
 /**
- * Send a query to the chat API (non-streaming)
- * @param mentionedFileIds - Optional file IDs to filter RAG search (for @ mentions)
- */
-export async function sendQuery(
-  userId: string,
-  sessionId: string,
-  query: string,
-  mentionedFileIds?: string[]
-): Promise<QueryResponse> {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/query`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        userId,
-        sessionId,
-        query,
-        mentionedFileIds,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new ChatApiError(
-        errorData.message || "Failed to send query",
-        response.status,
-        errorData
-      );
-    }
-
-    const data = await response.json();
-    return data;
-  } catch (error) {
-    if (error instanceof ChatApiError) throw error;
-    throw new ChatApiError(
-      error instanceof Error ? error.message : "Network error",
-      undefined,
-      error
-    );
-  }
-}
-
-/**
  * Send a streaming query to the chat API
  * Returns Server-Sent Events for real-time response streaming
  * @param onChunk - Callback function called for each streamed chunk
@@ -102,57 +58,41 @@ export async function sendStreamingQuery(
   query: string,
   onChunk: (chunk: StreamChunk) => void,
   mentionedFileIds?: string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  grade?: string
 ): Promise<void> {
   try {
     const response = await fetch(`${API_BASE_URL}/api/query/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId, sessionId, query, mentionedFileIds }),
+      body: JSON.stringify({ userId, sessionId, query, mentionedFileIds, grade }),
       signal,
     });
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Streaming request failed",
+        errorData.error || errorData.message || "Streaming request failed",
         response.status,
         errorData
       );
     }
 
-    const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
+    if (!response.body) throw new ChatApiError("Failed to get response stream");
 
-    if (!reader) throw new ChatApiError("Failed to get response stream");
-
-    let buffer = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        onChunk({ type: "done" } as StreamChunk);
-        break;
-      }
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() ?? "";
-
-      for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const jsonStr = line.slice(6).trim();
-        if (!jsonStr || jsonStr === "[DONE]") continue;
-        try {
-          onChunk(JSON.parse(jsonStr) as StreamChunk);
-        } catch {
-          // Stream may deliver partially-buffered JSON; skip silently.
-        }
-      }
-    }
+    let ended = false;
+    await readSSE<StreamChunk>(response.body, (chunk) => {
+      if (chunk.type === "done" || chunk.type === "error") ended = true;
+      onChunk(chunk);
+    });
+    if (!ended) throw new ChatApiError("The connection was lost before the end.");
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") return;
     if (error instanceof ChatApiError) throw error;
+    // fetch and the stream reader report a dead connection as a TypeError.
+    if (error instanceof TypeError) {
+      throw new ChatApiError("Cannot reach the MasterG server. Check that it is running.");
+    }
     throw new ChatApiError(
       error instanceof Error ? error.message : "Streaming error",
       undefined,
@@ -196,7 +136,7 @@ export async function uploadFile(
             const errorData = JSON.parse(xhr.responseText);
             reject(
               new ChatApiError(
-                errorData.message || "Upload failed",
+                errorData.error || errorData.message || "Upload failed",
                 xhr.status,
                 errorData
               )
@@ -246,7 +186,7 @@ export async function getAllSessions(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to fetch sessions",
+        errorData.error || errorData.message || "Failed to fetch sessions",
         response.status,
         errorData
       );
@@ -259,10 +199,8 @@ export async function getAllSessions(
       data.sessions?.map((session: ServerSession) => ({
         sessionId: session.sessionId,
         chatName: session.chatName,
-        messageCount: session.messages?.length || 0,
-        lastMessage:
-          session.messages?.[session.messages.length - 1]?.content ||
-          "New conversation",
+        messageCount: session.messageCount || 0,
+        lastMessage: session.lastMessage || "New conversation",
         createdAt: new Date(session.createdAt),
         updatedAt: new Date(session.updatedAt),
       })) || []
@@ -294,7 +232,7 @@ export async function getSessionDetails(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to fetch session details",
+        errorData.error || errorData.message || "Failed to fetch session details",
         response.status,
         errorData
       );
@@ -306,7 +244,7 @@ export async function getSessionDetails(
     return {
       userId: data.session.userId || userId,
       sessionId: data.session.sessionId,
-      chromaCollectionName: data.session.chromaCollectionName,
+      collectionName: data.session.collectionName,
       messages:
         data.session.messages?.map((msg: ServerMessage) => ({
           ...msg,
@@ -344,7 +282,7 @@ export async function deleteSession(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to delete session",
+        errorData.error || errorData.message || "Failed to delete session",
         response.status,
         errorData
       );
@@ -383,7 +321,7 @@ export async function updateChatName(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to update chat name",
+        errorData.error || errorData.message || "Failed to update chat name",
         response.status,
         errorData
       );
@@ -424,7 +362,7 @@ export async function updateSessionSettings(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to update settings",
+        errorData.error || errorData.message || "Failed to update settings",
         response.status,
         errorData
       );
@@ -458,7 +396,7 @@ export async function getSessionDocuments(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to fetch documents",
+        errorData.error || errorData.message || "Failed to fetch documents",
         response.status,
         errorData
       );
@@ -473,54 +411,8 @@ export async function getSessionDocuments(
         (file: { fileId: string; fileName: string; count?: number }) => ({
           fileId: file.fileId,
           fileName: file.fileName,
-          language: "unknown", // ChromaDB metadata doesn't include language in unique files
+          language: "unknown", // The file list has no language
           pageCount: file.count || 0, // count = number of chunks (usually 1 per page)
-          uploadedAt: new Date(),
-        })
-      ) || []
-    );
-  } catch (error) {
-    if (error instanceof ChatApiError) throw error;
-    throw new ChatApiError(
-      error instanceof Error ? error.message : "Network error",
-      undefined,
-      error
-    );
-  }
-}
-
-export async function getAllUserFiles(
-  userId: string,
-  sessionId: string
-): Promise<FileListItem[]> {
-  try {
-    const response = await fetch(
-      `${API_BASE_URL}/api/browse/files?userId=${encodeURIComponent(
-        userId
-      )}&sessionId=${encodeURIComponent(sessionId)}`,
-      {
-        method: "GET",
-      }
-    );
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new ChatApiError(
-        errorData.message || "Failed to fetch files",
-        response.status,
-        errorData
-      );
-    }
-
-    const data = await response.json();
-
-    return (
-      data.files?.map(
-        (file: { fileId: string; fileName: string; count?: number }) => ({
-          fileId: file.fileId,
-          fileName: file.fileName,
-          language: "unknown",
-          pageCount: file.count || 0,
           uploadedAt: new Date(),
         })
       ) || []
@@ -561,7 +453,7 @@ export async function deleteFile(
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new ChatApiError(
-        errorData.message || "Failed to delete file",
+        errorData.error || errorData.message || "Failed to delete file",
         response.status,
         errorData
       );

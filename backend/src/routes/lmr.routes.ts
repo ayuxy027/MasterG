@@ -1,8 +1,8 @@
-import { Router } from "express";
+import { Router } from "../http";
 import { lmrController } from "../controllers/lmr.controller";
-import { upload } from "../middleware/multer.middleware";
+import { uploadDocument } from "../middleware/upload.middleware";
 
-const router = Router();
+const router = new Router();
 
 /**
  * POST /api/lmr/upload
@@ -10,7 +10,7 @@ const router = Router();
  */
 router.post(
   "/upload",
-  upload.single("file"),
+  uploadDocument,
   lmrController.uploadDocument.bind(lmrController)
 );
 
@@ -60,13 +60,6 @@ router.post(
   "/generate/all",
   lmrController.generateAllContent.bind(lmrController)
 );
-
-/**
- * POST /api/lmr/download/pdf
- * Download PDF with all generated content
- * Body: { fileId: string, language?: string, fileName?: string }
- */
-router.post("/download/pdf", lmrController.downloadPDF.bind(lmrController));
 
 /**
  * GET /api/lmr/history

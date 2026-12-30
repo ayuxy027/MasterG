@@ -1,8 +1,8 @@
-import { Router } from 'express';
+import { Router } from "../http";
 import { queryController } from '../controllers/query.controller';
 import { asyncHandler } from '../middleware/error.middleware';
 
-const router = Router();
+const router = new Router();
 
 /**
  * POST /api/query

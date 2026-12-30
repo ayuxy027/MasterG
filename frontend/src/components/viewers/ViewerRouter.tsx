@@ -10,7 +10,6 @@ interface ViewerRouterProps {
     url: string;
     fileName: string;
     fileType: ViewerType;
-    textContent?: string;
 }
 
 /**
@@ -77,22 +76,22 @@ export const getViewerTypeFromExtension = (fileName: string): ViewerType => {
  * Viewer Router Component
  * Routes to the appropriate viewer based on file type
  */
-const ViewerRouter: React.FC<ViewerRouterProps> = ({ url, fileName, fileType, textContent }) => {
+const ViewerRouter: React.FC<ViewerRouterProps> = ({ url, fileName, fileType }) => {
     switch (fileType) {
         case 'pdf':
             return <PDFViewer key={url} url={url} fileName={fileName} />;
 
         case 'text':
-            return <TextViewer url={url} fileName={fileName} content={textContent} />;
+            return <TextViewer key={url} url={url} fileName={fileName} />;
 
         case 'image':
-            return <ImageViewer url={url} fileName={fileName} />;
+            return <ImageViewer key={url} url={url} fileName={fileName} />;
 
         case 'docx':
-            return <DocViewer url={url} fileName={fileName} />;
+            return <DocViewer key={url} url={url} fileName={fileName} />;
 
         case 'ppt':
-            return <DocViewer url={url} fileName={fileName} />;
+            return <DocViewer key={url} url={url} fileName={fileName} />;
 
         case 'unknown':
         default:

@@ -1,35 +1,25 @@
-import { Router } from "express";
-import multer from "multer";
+import { Router } from "../http";
+import { uploadSingle } from "../http/upload";
 import { transcribeAudio } from "../controllers/speech.controller";
 
-const router = Router();
+const router = new Router();
 
-// Configure multer for audio upload (in-memory storage)
-const audioUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: {
-        fileSize: 25 * 1024 * 1024, // 25MB max
-    },
-    fileFilter: (req, file, cb) => {
-        // Accept common audio formats
-        const allowedTypes = [
-            "audio/webm",
-            "audio/wav",
-            "audio/mpeg",
-            "audio/mp3",
-            "audio/ogg",
-            "audio/mp4",
-            "audio/x-m4a",
-            "audio/wave",
-            "audio/x-wav",
-        ];
-
-        if (allowedTypes.includes(file.mimetype)) {
-            cb(null, true);
-        } else {
-            cb(new Error(`Unsupported audio format: ${file.mimetype}`));
-        }
-    },
+// Audio is kept in memory and handed straight to the transcriber.
+const audioUpload = uploadSingle({
+    field: "audio",
+    maxBytes: 25 * 1024 * 1024, // 25MB max
+    allowedTypes: [
+        "audio/webm",
+        "audio/wav",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/ogg",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/wave",
+        "audio/x-wav",
+    ],
+    rejectMessage: (mimetype) => `Unsupported audio format: ${mimetype}`,
 });
 
 /**
@@ -39,6 +29,6 @@ const audioUpload = multer({
  * Request: multipart/form-data with 'audio' field
  * Response: { success: true, data: { text: string, language?: string, duration?: number } }
  */
-router.post("/transcribe", audioUpload.single("audio"), transcribeAudio);
+router.post("/transcribe", audioUpload, transcribeAudio);
 
 export default router;

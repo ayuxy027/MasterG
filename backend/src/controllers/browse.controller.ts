@@ -1,4 +1,4 @@
-import { Request, Response } from 'express';
+import { Request, Response } from "../http";
 import { vectorDBService } from '../services/vectordb.service';
 import { chatService } from '../services/chat.service';
 import { fileStorageService } from '../services/fileStorage.service';
@@ -10,7 +10,9 @@ export class BrowseController {
    */
   async getAllDocuments(req: Request, res: Response): Promise<void> {
     try {
-      const { limit = 50, offset = 0, userId, sessionId } = req.query;
+      const { userId, sessionId } = req.query;
+      const limit = Math.min(Math.max(Math.trunc(Number(req.query.limit)) || 50, 1), 1000);
+      const offset = Math.max(Math.trunc(Number(req.query.offset)) || 0, 0);
 
       if (!userId || !sessionId) {
         res.status(400).json({
@@ -21,14 +23,14 @@ export class BrowseController {
       }
 
       // Get the chat-specific collection name
-      const collectionName = await chatService.getChromaCollectionName(
+      const collectionName = await chatService.getCollectionName(
         userId as string,
         sessionId as string
       );
 
       const documents = await vectorDBService.getAllDocuments(
-        Number(limit),
-        Number(offset),
+        limit,
+        offset,
         collectionName
       );
 
@@ -61,7 +63,7 @@ export class BrowseController {
       }
 
       // Get the chat-specific collection name
-      const collectionName = await chatService.getChromaCollectionName(
+      const collectionName = await chatService.getCollectionName(
         userId as string,
         sessionId as string
       );
@@ -98,7 +100,7 @@ export class BrowseController {
       }
 
       // Get the chat-specific collection name
-      const collectionName = await chatService.getChromaCollectionName(
+      const collectionName = await chatService.getCollectionName(
         userId as string,
         sessionId as string
       );
@@ -119,11 +121,8 @@ export class BrowseController {
   }
 
   /**
-   * Delete a file from the session
-   * Performs complete cleanup:
-   * 1. Delete from ChromaDB (vector embeddings)
-   * 2. Delete from MongoDB (document content)
-   * 3. Delete physical file from uploads folder
+   * Delete a file from the session: its vectors, its document rows and the
+   * stored file with its preview.
    */
   async deleteFile(req: Request, res: Response): Promise<void> {
     try {
@@ -138,47 +137,18 @@ export class BrowseController {
         return;
       }
 
-      console.log(`🗑️ Deleting file: ${fileId} (user: ${userId}, session: ${sessionId})`);
-
-      // 1. Get the chat-specific ChromaDB collection name
-      const collectionName = await chatService.getChromaCollectionName(
+      const collectionName = await chatService.getCollectionName(
         userId as string,
         sessionId as string
       );
 
-      // 2. Delete from ChromaDB (vector embeddings)
-      try {
-        await vectorDBService.deleteByFileId(fileId, collectionName);
-        console.log(`✅ Deleted embeddings from ChromaDB for file: ${fileId}`);
-      } catch (chromaError) {
-        console.error('ChromaDB deletion error:', chromaError);
-        // Continue with other deletions
-      }
-
-      // 3. Delete from MongoDB (document content)
-      try {
-        await documentService.deleteDocument(fileId);
-        console.log(`✅ Deleted document from MongoDB for file: ${fileId}`);
-      } catch (mongoError) {
-        console.error('MongoDB deletion error:', mongoError);
-        // Continue with file deletion
-      }
-
-      // 4. Delete physical file from uploads folder
-      try {
-        const filePath = await fileStorageService.getFilePath(
-          userId as string,
-          sessionId as string,
-          fileId
-        );
-        if (filePath) {
-          await fileStorageService.deleteFile(filePath);
-          console.log(`✅ Deleted physical file: ${filePath}`);
-        }
-      } catch (fileError) {
-        console.error('File deletion error:', fileError);
-        // File might already be deleted
-      }
+      await vectorDBService.deleteByFileId(fileId, collectionName);
+      await documentService.deleteDocument(fileId, userId as string, sessionId as string);
+      await fileStorageService.deleteDocumentFiles(
+        userId as string,
+        sessionId as string,
+        fileId
+      );
 
       res.status(200).json({
         success: true,

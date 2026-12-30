@@ -1,4 +1,4 @@
-import { Request, Response } from "express";
+import { Request, Response, publicMessage } from "../http";
 import { chatService } from "../services/chat.service";
 import { vectorDBService } from "../services/vectordb.service";
 import { asyncRAGOrchestratorService } from "../services/asyncRAGOrchestrator.service";
@@ -30,7 +30,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to get chat sessions",
+        error: publicMessage(error, "Failed to get chat sessions"),
       });
     }
   }
@@ -51,11 +51,10 @@ export class ChatController {
         return;
       }
 
-      // Get session from MongoDB
       const session = await chatService.getOrCreateSession(userId, sessionId);
 
       // Get files uploaded to this chat session
-      const collectionName = session.chromaCollectionName;
+      const collectionName = session.collectionName;
       const files = await vectorDBService.getUniqueFiles(collectionName);
 
       res.status(200).json({
@@ -63,7 +62,7 @@ export class ChatController {
         session: {
           sessionId: session.sessionId,
           messages: session.messages,
-          chromaCollectionName: session.chromaCollectionName,
+          collectionName: session.collectionName,
           createdAt: session.createdAt,
           updatedAt: session.updatedAt,
           language: session.language,
@@ -76,7 +75,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to get session details",
+        error: publicMessage(error, "Failed to get session details"),
       });
     }
   }
@@ -107,7 +106,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to delete chat session",
+        error: publicMessage(error, "Failed to delete chat session"),
       });
     }
   }
@@ -147,7 +146,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to update chat name",
+        error: publicMessage(error, "Failed to update chat name"),
       });
     }
   }
@@ -156,8 +155,6 @@ export class ChatController {
    * Process chat query with RAG
    */
   async queryChat(req: Request, res: Response): Promise<void> {
-    const startTime = Date.now();
-
     try {
       const { query, userId, sessionId } = req.body;
 
@@ -169,39 +166,38 @@ export class ChatController {
         return;
       }
 
-      // Get or create session with full chat history
-      const session = await chatService.getOrCreateSession(userId, sessionId);
-      const chromaCollectionName = session.chromaCollectionName;
+      const collectionName = await chatService.getCollectionName(userId, sessionId);
 
       // Get recent chat history for context (last 10 messages)
-      const chatHistory = await chatService.getRecentMessages(
-        userId,
-        sessionId,
-        10
-      );
+      const chatHistory = await chatService.getRecentMessages(userId, sessionId, 10);
 
+      let result;
+      try {
+        result = await asyncRAGOrchestratorService.processQuery(
+          query,
+          chatHistory,
+          collectionName,
+          req.signal
+        );
+      } catch (error) {
+        if (!req.signal.aborted) throw error;
+        // The client left: keep the question, there is no answer to store.
+        if (chatService.hasSession(userId, sessionId)) {
+          chatService.addMessage(userId, sessionId, { role: "user", content: query });
+        }
+        res.end();
+        return;
+      }
 
-
-      const result = await asyncRAGOrchestratorService.processQuery(
-        query,
-        chatHistory,
-        chromaCollectionName
-      );
-
-      // Save user message
-      await chatService.addMessage(userId, sessionId, {
-        role: "user",
-        content: query,
-      });
-
-      // Save assistant response
-      await chatService.addMessage(userId, sessionId, {
-        role: "assistant",
-        content: result.answer,
-        sources: result.sources,
-      });
-
-
+      // Saving into a chat deleted meanwhile would bring it back.
+      if (chatService.hasSession(userId, sessionId)) {
+        chatService.addMessage(userId, sessionId, { role: "user", content: query });
+        chatService.addMessage(userId, sessionId, {
+          role: "assistant",
+          content: result.answer,
+          sources: result.sources,
+        });
+      }
 
       res.status(200).json({
         success: true,
@@ -214,7 +210,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to process query",
+        error: publicMessage(error, "Failed to process query"),
       });
     }
   }
@@ -234,7 +230,7 @@ export class ChatController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Health check failed",
+        error: publicMessage(error, "Health check failed"),
       });
     }
   }
@@ -267,13 +263,13 @@ export class ChatController {
     } catch (error: any) {
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to update session settings",
+        error: publicMessage(error, "Failed to update session settings"),
       });
     }
   }
 
   /**
-   * Translate a message using NLLB and persist to MongoDB
+   * Translate a message using NLLB and persist it
    */
   async translateMessage(req: Request, res: Response): Promise<void> {
     try {
@@ -298,7 +294,7 @@ export class ChatController {
       }
 
       // Import NLLB and language services
-      const { nllbService } = await import("../services/nllb.service");
+      const { translationService } = await import("../services/translation.service");
       const { languageService } = await import("../services/language.service");
       const { env } = await import("../config/env");
 
@@ -319,19 +315,16 @@ export class ChatController {
       const tgtLang = languageService.toNLLBCode(tgtCode as any);
 
       // Translate using NLLB
-      const translated = await nllbService.translate(text, {
+      const translated = await translationService.translate(text, {
         srcLang: srcLang,
         tgtLang: tgtLang,
+        signal: req.signal,
       });
 
-      // Persist translation to MongoDB in background
-      chatService.saveMessageTranslation(
-        userId,
-        sessionId,
-        text,
-        translated,
-        targetLanguage || "hi"
-      ).catch(err => console.error("Background save translation error:", err));
+      // A failed save must not lose the translation we already have.
+      await chatService
+        .saveMessageTranslation(userId, sessionId, text, translated, targetLanguage || "hi")
+        .catch((err) => console.error("Save translation error:", err));
 
       res.json({
         success: true,
@@ -339,9 +332,9 @@ export class ChatController {
       });
     } catch (error: any) {
       console.error("Translation error:", error);
-      res.status(500).json({
+      res.status(error.statusCode || 500).json({
         success: false,
-        error: error.message || "Translation failed",
+        error: publicMessage(error, "Translation failed"),
       });
     }
   }

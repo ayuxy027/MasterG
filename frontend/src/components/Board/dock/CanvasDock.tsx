@@ -1,8 +1,5 @@
 import React, { useMemo, useRef, useState, useEffect } from 'react';
-import { HiOutlineCursorClick } from 'react-icons/hi';
-import { LuPencil, LuPalette, LuRotateCcw, LuTrash2, LuEraser, LuWrench, LuSave, LuFolderOpen, LuClock, LuFileText } from 'react-icons/lu';
-import { MdOutlineEventNote } from 'react-icons/md';
-import { Bot, X, ZoomIn, ZoomOut, Maximize2, Trash2, Clock } from 'lucide-react';
+import { Bot, X, ZoomIn, ZoomOut, Maximize2, Trash2, Clock, MousePointerClick, NotepadText, Pencil, Palette, RotateCcw, Eraser, Wrench, Save, FolderOpen, FileText } from 'lucide-react';
 import { BoardSession, boardSessionApi } from '../../../services/boardApi';
 
 interface CanvasDockProps {
@@ -139,11 +136,11 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
 
   const primaryTools = useMemo(
     () => [
-      { id: 'select', icon: HiOutlineCursorClick, label: 'Select' },
-      { id: 'pen', icon: LuPencil, label: 'Pen' },
-      { id: 'eraser', icon: LuEraser, label: 'Eraser' },
-      { id: 'sticky-note', icon: MdOutlineEventNote, label: 'Note' },
-      { id: 'operate', icon: LuWrench, label: 'Operate' },
+      { id: 'select', icon: MousePointerClick, label: 'Select' },
+      { id: 'pen', icon: Pencil, label: 'Pen' },
+      { id: 'eraser', icon: Eraser, label: 'Eraser' },
+      { id: 'sticky-note', icon: NotepadText, label: 'Note' },
+      { id: 'operate', icon: Wrench, label: 'Operate' },
     ],
     []
   );
@@ -260,7 +257,7 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
           {/* Color & Size */}
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-2">
-              <LuPalette size={16} className="text-orange-500" />
+              <Palette size={16} className="text-orange-500" />
               <button
                 onClick={() => colorInputRef.current?.click()}
                 className="w-6 h-6 rounded-full border-2 border-orange-300 shadow-sm hover:scale-110 transition-transform"
@@ -325,14 +322,14 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
               className="p-2 text-orange-600 hover:bg-orange-50 rounded-lg transition-colors"
               title="Undo"
             >
-              <LuRotateCcw size={16} />
+              <RotateCcw size={16} />
             </button>
             <button
               onClick={onClear}
               className="p-2 text-red-500 hover:bg-red-50 rounded-lg transition-colors"
               title="Clear All"
             >
-              <LuTrash2 size={16} />
+              <Trash2 size={16} />
             </button>
           </div>
 
@@ -353,7 +350,7 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
               {isSaving ? (
                 <div className="w-4 h-4 border-2 border-green-500 border-t-transparent rounded-full animate-spin" />
               ) : (
-                <LuSave size={16} />
+                <Save size={16} />
               )}
               <span className="text-xs font-medium">Save</span>
             </button>
@@ -365,7 +362,7 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
                 }`}
               title="Recent Boards"
             >
-              <LuClock size={16} />
+              <Clock size={16} />
               <span className="text-xs font-medium">Recent</span>
             </button>
             <button
@@ -373,7 +370,7 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
               className="flex flex-col items-center gap-1 px-2 py-1 text-orange-600 hover:bg-orange-50 rounded-lg transition-colors"
               title="New Board"
             >
-              <LuFolderOpen size={16} />
+              <FolderOpen size={16} />
               <span className="text-xs font-medium">New</span>
             </button>
 
@@ -400,7 +397,7 @@ const CanvasDock: React.FC<CanvasDockProps> = ({
                     </div>
                   ) : sessions.length === 0 ? (
                     <div className="flex flex-col items-center justify-center py-8 text-gray-400">
-                      <LuFileText size={32} className="mb-2" />
+                      <FileText size={32} className="mb-2" />
                       <p className="text-sm">No saved boards yet</p>
                       <p className="text-xs">Your boards will appear here</p>
                     </div>

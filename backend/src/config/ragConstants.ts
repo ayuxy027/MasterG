@@ -1,3 +1,5 @@
+import { env } from "./env";
+
 export const RAG_CONSTANTS = Object.freeze({
   // Chunking
   CHUNK_TOK: 400,
@@ -5,15 +7,19 @@ export const RAG_CONSTANTS = Object.freeze({
 
   // Context windows
   EMBED_CTX: 2048,
-  LLM_CTX: 32768,
+  // Sent with every request to the chat model: Ollama reloads a model whose size changes.
+  LLM_CTX: env.OLLAMA_NUM_CTX,
 
-  // Retrieval - optimized for 32k window
+  // Document text in one prompt. Ollama silently drops the start of a prompt that is too long.
+  MAX_DOC_TOK: Math.floor(env.OLLAMA_NUM_CTX / 2),
+
+  // Retrieval
   RETRIEVE_K: 6,
   RERANK_THRESHOLD: 0.22,
 
-  // Output constraints - maximize usage of 32k window
+  // Output constraints
   MAX_OUT_MIN: 500, // Minimum output tokens
-  MAX_OUT_MAX: 24000, // Maximum output ~75% of context (allowing space for prompt)
+  MAX_OUT_MAX: Math.floor(env.OLLAMA_NUM_CTX / 2), // The other half is for the prompt
 
   // History - keep minimal for context efficiency
   HISTORY_TURNS: 3, // Only last 3 turns to save tokens
@@ -56,5 +62,3 @@ export const RAG_CONSTANTS = Object.freeze({
     TRANSLATE: 200,
   },
 } as const);
-
-export type RAGConstants = typeof RAG_CONSTANTS;

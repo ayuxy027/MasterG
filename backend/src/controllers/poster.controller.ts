@@ -1,4 +1,4 @@
-import { Request, Response } from "express";
+import { Request, Response, publicMessage } from "../http";
 import { posterService } from "../services/poster.service";
 
 export class PosterController {
@@ -12,11 +12,17 @@ export class PosterController {
         query,
         category = "general-knowledge",
         language = "English",
-        count = 1,
+        count: requested = 1,
         aspectRatio = "1:1",
       } = req.body;
+      const count = Number(requested);
 
       // Validation
+      if (typeof category !== "string") {
+        res.status(400).json({ success: false, error: "Category must be a string" });
+        return;
+      }
+
       if (!query || typeof query !== "string" || query.trim().length === 0) {
         res.status(400).json({
           success: false,
@@ -25,7 +31,7 @@ export class PosterController {
         return;
       }
 
-      if (count < 1 || count > 4) {
+      if (!Number.isInteger(count) || count < 1 || count > 4) {
         res.status(400).json({
           success: false,
           error: "Count must be between 1 and 4",
@@ -33,50 +39,13 @@ export class PosterController {
         return;
       }
 
-      console.log(`🎨 Generating ${count} poster(s) for category: ${category}`);
-
-      // Single image generation
-      if (count === 1) {
-        const enhancedPrompt = await posterService.enhanceQuery({
-          query: query.trim(),
-          category: category.trim(),
-          language,
-          aspectRatio,
-        });
-
-        const imageBase64 = await posterService.generateImage({
-          prompt: enhancedPrompt,
-          aspectRatio,
-          sampleCount: 1,
-        });
-
-        const promptString = `Positive: ${enhancedPrompt.positive}\nNegative: ${enhancedPrompt.negative}`;
-
-        res.status(200).json({
-          success: true,
-          posters: [
-            {
-              imageBase64,
-              enhancedPrompt: promptString,
-              mimeType: "image/png",
-            },
-          ],
-          metadata: {
-            category,
-            language,
-            originalQuery: query.trim(),
-          },
-        });
-        return;
-      }
-
-      // Multiple images generation
       const posters = await posterService.generateMultiplePosters(
         query.trim(),
         category.trim(),
         count,
         language,
-        aspectRatio
+        aspectRatio,
+        req.signal
       );
 
       res.status(200).json({
@@ -89,11 +58,16 @@ export class PosterController {
           category,
           language,
           originalQuery: query.trim(),
-          count: posters.length,
+          count: count > 1 ? posters.length : undefined,
         },
       });
     } catch (error: any) {
-      console.error("Poster generation error:", error);
+      // Nobody is left to read the answer.
+      if (req.signal.aborted) {
+        res.status(499).end();
+        return;
+      }
+      console.error("Poster generation error:", error.message);
 
       // Handle specific errors
       if (
@@ -121,7 +95,7 @@ export class PosterController {
 
       res.status(500).json({
         success: false,
-        error: error.message || "Failed to generate poster",
+        error: publicMessage(error, "Failed to generate poster"),
       });
     }
   }

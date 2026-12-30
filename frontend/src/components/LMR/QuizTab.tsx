@@ -15,13 +15,14 @@ const QuizTab: React.FC<QuizTabProps> = ({ quizData, isLoading }) => {
   const [showResults, setShowResults] = useState(false);
   const [score, setScore] = useState(0);
 
+  // A quiz made again has the same ids, so loading is what marks a new one.
   const quizSignature = quizData.map((q) => q.id).join(",");
   useEffect(() => {
     setSelectedAnswers({});
     setShowResults(false);
     setScore(0);
     setCurrentQuiz(0);
-  }, [quizSignature]);
+  }, [quizSignature, isLoading]);
 
   const handleAnswerSelect = (quizId: number, optionIndex: number) => {
     if (!showResults) {

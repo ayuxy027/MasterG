@@ -1,129 +1,20 @@
-import { Router } from "express";
-import { stitchController } from "../controllers/stitch.controller";
-import { asyncHandler } from "../middleware/error.middleware";
+import { Router } from "../http";
+import { stitchController as stitch } from "../controllers/stitch.controller";
 
-const router = Router();
+const router = new Router();
 
-/**
- * GET /api/stitch/status
- * Check Ollama connection status
- */
-router.get(
-  "/status",
-  asyncHandler(stitchController.checkConnection.bind(stitchController))
-);
+router.get("/status", (req, res) => stitch.getStatus(req, res));
+router.get("/status/nllb", (req, res) => stitch.getTranslationStatus(req, res));
+router.post("/warm", (req, res) => stitch.warm(req, res));
 
-/**
- * GET /api/stitch/models
- * List available Ollama models
- */
-router.get(
-  "/models",
-  asyncHandler(stitchController.listModels.bind(stitchController))
-);
+router.post("/generate", (req, res) => stitch.generateContent(req, res));
+router.post("/refine", (req, res) => stitch.refineContent(req, res));
+router.post("/translate", (req, res) => stitch.translateContent(req, res));
 
-/**
- * POST /api/stitch/generate
- * Generate educational content (always in English)
- * Body: { topic, grade, subject, culturalContext, stream? }
- */
-router.post(
-  "/generate",
-  asyncHandler(stitchController.generateContent.bind(stitchController))
-);
-
-/**
- * POST /api/stitch/refine
- * Refine existing content based on user query
- * Body: { content, refineQuery, mode?, stream? }
- */
-router.post(
-  "/refine",
-  asyncHandler(stitchController.refineContent.bind(stitchController))
-);
-
-/**
- * POST /api/stitch/pdf
- * Generate PDF from content (not yet implemented)
- * Body: { content }
- */
-router.post(
-  "/pdf",
-  asyncHandler(stitchController.generatePDF.bind(stitchController))
-);
-
-/**
- * POST /api/stitch/translate
- * Translate generated content using NLLB-200
- * Body: { text, sourceLanguage, targetLanguage, stream? }
- */
-router.post(
-  "/translate",
-  asyncHandler(stitchController.translateContent.bind(stitchController))
-);
-
-/**
- * GET /api/stitch/status/nllb
- * Check NLLB-200 connection status
- */
-router.get(
-  "/status/nllb",
-  asyncHandler(stitchController.checkNLLBStatus.bind(stitchController))
-);
-
-/**
- * GET /api/stitch/status/groq
- * Check Groq API connection status
- */
-router.get(
-  "/status/groq",
-  asyncHandler(stitchController.checkGroqStatus.bind(stitchController))
-);
-
-/**
- * GET /api/stitch/sessions/:userId
- * Get all Stitch sessions for a user
- */
-router.get(
-  "/sessions/:userId",
-  asyncHandler(stitchController.getAllSessions.bind(stitchController))
-);
-
-/**
- * GET /api/stitch/sessions/:userId/:sessionId
- * Get a specific Stitch session
- */
-router.get(
-  "/sessions/:userId/:sessionId",
-  asyncHandler(stitchController.getSession.bind(stitchController))
-);
-
-/**
- * POST /api/stitch/sessions/:userId/:sessionId
- * Save or update a Stitch session
- */
-router.post(
-  "/sessions/:userId/:sessionId",
-  asyncHandler(stitchController.saveSession.bind(stitchController))
-);
-
-/**
- * DELETE /api/stitch/sessions/:userId/:sessionId
- * Delete a Stitch session
- */
-router.delete(
-  "/sessions/:userId/:sessionId",
-  asyncHandler(stitchController.deleteSession.bind(stitchController))
-);
-
-/**
- * PATCH /api/stitch/sessions/:userId/:sessionId/name
- * Update session name
- */
-router.patch(
-  "/sessions/:userId/:sessionId/name",
-  asyncHandler(stitchController.updateSessionName.bind(stitchController))
-);
+router.get("/sessions/:userId", (req, res) => stitch.getAllSessions(req, res));
+router.get("/sessions/:userId/:sessionId", (req, res) => stitch.getSession(req, res));
+router.post("/sessions/:userId/:sessionId", (req, res) => stitch.saveSession(req, res));
+router.delete("/sessions/:userId/:sessionId", (req, res) => stitch.deleteSession(req, res));
+router.patch("/sessions/:userId/:sessionId/name", (req, res) => stitch.updateSessionName(req, res));
 
 export default router;
-

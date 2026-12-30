@@ -1,6 +1,5 @@
 import React, { useState, useRef, useCallback } from 'react';
-import { LuSettings } from 'react-icons/lu';
-import { Sparkles } from 'lucide-react';
+import { Sparkles, Settings } from 'lucide-react';
 import MarkdownRenderer from '../../ui/MarkdownRenderer';
 
 interface StickyNoteProps {
@@ -197,7 +196,7 @@ const StickyNote: React.FC<StickyNoteProps> = ({
           onClick={handleSettingsClick}
           title="Settings"
         >
-          <LuSettings size={12} className="text-gray-600" />
+          <Settings size={12} className="text-gray-600" />
         </button>
       )}
 
@@ -460,5 +459,6 @@ const StickyNote: React.FC<StickyNoteProps> = ({
   );
 };
 
-export default StickyNote;
+// Memoised so that panning and dragging one note do not re-render the others.
+export default React.memo(StickyNote);
 

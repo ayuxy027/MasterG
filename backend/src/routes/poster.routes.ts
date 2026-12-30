@@ -1,8 +1,8 @@
-import { Router } from 'express';
+import { Router } from "../http";
 import { posterController } from '../controllers/poster.controller';
 import { asyncHandler } from '../middleware/error.middleware';
 
-const router = Router();
+const router = new Router();
 
 /**
  * POST /api/posters/generate

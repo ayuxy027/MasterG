@@ -1,4 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap");
 @import "tailwindcss";
 
 :root {
@@ -115,4 +114,10 @@ body {
 .katex {
   margin: 0 !important;
   padding: 0 !important;
+}
+
+/* Maths and code read left to right, also inside Urdu, Sindhi and Kashmiri text. */
+.markdown-content :is(pre, code, .katex) {
+  direction: ltr;
+  unicode-bidi: isolate;
 }

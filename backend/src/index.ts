@@ -1,8 +1,7 @@
-import express, { Request, Response } from "express";
-import cors from "cors";
+import { Request, Response, Router, serve } from "./http";
 import env from "./config/env";
-import { connectDatabase } from "./config/database";
-import { errorHandler } from "./middleware/error.middleware";
+import { nllbService } from "./services/nllb.service";
+import { closeDatabase } from "./db";
 import uploadRoutes from "./routes/upload.routes";
 import queryRoutes from "./routes/query.routes";
 import chatRoutes from "./routes/chat.routes";
@@ -17,19 +16,7 @@ import boardRoutes from "./routes/board.routes";
 import documentTreeRoutes from "./routes/documentTree.routes";
 import planRoutes from "./routes/plan.routes";
 
-const app = express();
-
-// Middleware
-// CORS - Allow all origins
-app.use(cors({
-  origin: true, // Allow all origins
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "Accept"],
-  exposedHeaders: ["Content-Type"],
-}));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+const app = new Router();
 
 // Routes
 app.get("/", (req: Request, res: Response) => {
@@ -41,7 +28,7 @@ app.get("/", (req: Request, res: Response) => {
       "PDF page-wise processing",
       "Multi-file type support (PDF, TXT, DOCX, PPT, Images)",
       "Document preview with file streaming",
-      "Stateful chat history (MongoDB)",
+      "Stateful chat history (SQLite)",
       "Multi-document support",
       "Multilingual support (22 Indian languages)",
       "Autonomous language detection",
@@ -78,50 +65,30 @@ app.use("/api/board", boardRoutes);
 app.use("/api/document-tree", documentTreeRoutes);
 app.use("/api/plan", planRoutes);
 
-// Error handling middleware (must be last)
-app.use(errorHandler);
-
-// Initialize and start server
-async function startServer() {
-  // Connect to MongoDB (optional - app works without it)
-  await connectDatabase();
-
-  // Check ChromaDB connection
+async function reportService(name: string, url: string): Promise<void> {
   try {
-    const chromaResponse = await fetch(`${env.CHROMA_URL}/api/v1/heartbeat`);
-    if (chromaResponse.ok) {
-      console.log('ChromaDB connected');
-    }
-  } catch (error) {
-    // ChromaDB not available - silent
+    const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    if (response.ok) console.log(`${name} connected`);
+  } catch {
+    // Optional service, not running.
   }
-
-  // Check Ollama connection
-  try {
-    const ollamaUrl = env.OLLAMA_URL || 'http://localhost:11434';
-    const ollamaResponse = await fetch(`${ollamaUrl}/api/tags`);
-    if (ollamaResponse.ok) {
-      console.log('Ollama connected');
-    }
-  } catch (error) {
-    // Ollama not available - silent
-  }
-
-  // Check Whisper availability
-  const fs = await import('fs');
-  const path = await import('path');
-  const whisperPath = path.join(__dirname, '..', 'bin', 'whisper', 'whisper-cli.exe');
-  if (fs.existsSync(whisperPath)) {
-    console.log('Whisper is running');
-  }
-
-  // Start server
-  app.listen(env.PORT, () => {
-    console.log(`Server running on port ${env.PORT}`);
-  });
 }
 
-startServer().catch((error) => {
-  console.error("Failed to start server:", error);
-  process.exit(1);
-});
+// Accept requests right away. Ollama is optional, so waiting for
+// it would only delay startup.
+const server = serve(app, env.PORT);
+console.log(`Server running on port ${server.port}`);
+
+void reportService("Ollama", `${env.OLLAMA_URL}/api/tags`);
+
+let stopping = false;
+async function shutdown(): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  nllbService.stop();
+  await server.stop(true);
+  closeDatabase();
+  process.exit(0);
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

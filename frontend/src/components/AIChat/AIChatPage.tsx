@@ -39,6 +39,9 @@ const AIChatPage: React.FC = () => {
   const [messages, setMessages] = useState<MessageUI[]>([]);
   const [pendingStudyPrompt, setPendingStudyPrompt] = useState<string | null>(null);
   const clientCreatedSessionsRef = React.useRef<Set<string>>(new Set());
+  const streamAbortRef = React.useRef<AbortController | null>(null);
+  // Which session's messages are wanted, to drop late responses for others.
+  const messagesSessionRef = React.useRef<string | null>(null);
 
   // Global Settings
   const [selectedLanguage, setSelectedLanguage] = useState("hi");
@@ -64,23 +67,23 @@ const AIChatPage: React.FC = () => {
       setSessions(sortedSessions);
 
       // Auto-select first session if available and none selected
-      if (sortedSessions.length > 0 && !currentSessionId) {
-        setCurrentSessionId(sortedSessions[0].sessionId);
+      if (sortedSessions.length > 0) {
+        setCurrentSessionId((current) => current || sortedSessions[0].sessionId);
       }
     } catch (error) {
       console.error("Failed to load sessions:", error);
       if (error instanceof ChatApiError) {
-        // Graceful degradation - backend might not have MongoDB
         setSessions([]);
       }
     } finally {
       setSessionsLoading(false);
     }
-  }, [userId, currentSessionId]);
+  }, [userId]);
 
   const loadSessionMessages = useCallback(async (sessionId: string) => {
     try {
       const sessionDetails = await getSessionDetails(userId, sessionId);
+      if (messagesSessionRef.current !== sessionId) return;
       const uiMessages: MessageUI[] = sessionDetails.messages.map(
         (msg, idx) => ({
           id: `${sessionId}-${idx}`,
@@ -101,22 +104,40 @@ const AIChatPage: React.FC = () => {
 
     } catch (error) {
       console.error("Failed to load session messages:", error);
+      if (messagesSessionRef.current !== sessionId) return;
       // Start fresh if session doesn't exist
       setMessages([]);
     }
   }, [userId]);
+
+  // A reply or upload that ends after its chat was left must not post into the one now open.
+  const setSessionMessages = useCallback(
+    (update: React.SetStateAction<MessageUI[]>) => {
+      if (messagesSessionRef.current === currentSessionId) setMessages(update);
+    },
+    [currentSessionId]
+  );
 
   // Load sessions on mount
   useEffect(() => {
     loadSessions();
   }, [loadSessions]);
 
+  // Stop the reply when its session is left or the page is closed.
+  useEffect(() => () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+  }, [currentSessionId]);
+
   useEffect(() => {
+    messagesSessionRef.current = currentSessionId;
     if (!currentSessionId) return;
     if (clientCreatedSessionsRef.current.has(currentSessionId)) {
       setMessages([]);
       return;
     }
+    // The last chat's messages are not this one's, even while loading.
+    setMessages([]);
     loadSessionMessages(currentSessionId);
   }, [currentSessionId, loadSessionMessages]);
 
@@ -370,15 +391,19 @@ const AIChatPage: React.FC = () => {
         {/* Main Content */}
         <div className="flex-1 overflow-hidden">
           {activeTab === "chat" && currentSessionId ? (
+            // Keyed, so a draft, its mentions and uploads stay with their chat.
             <ChatInterface
+              key={currentSessionId}
               userId={userId}
               sessionId={currentSessionId}
               messages={messages}
-              setMessages={setMessages}
+              setMessages={setSessionMessages}
               onSessionUpdate={handleSessionUpdate}
               initialPrompt={pendingStudyPrompt}
               onInitialPromptConsumed={() => setPendingStudyPrompt(null)}
               selectedLanguage={selectedLanguage}
+              selectedGrade={selectedGrade}
+              streamAbortRef={streamAbortRef}
             />
           ) : activeTab === "resources" && currentSessionId ? (
             <ResourcesPanel userId={userId} sessionId={currentSessionId} />

@@ -1,35 +1,12 @@
-import express, { Request, Response } from "express";
-import axios from "axios";
-import mongoose from "mongoose";
+import { fitTokens } from "../utils/tokenCounter";
+import { RAG_CONSTANTS } from "../config/ragConstants";
+import { Request, Response, Router, publicMessage } from "../http";
+import { http } from "../http/client";
 import { chatService } from "../services/chat.service";
-import { vectorDBService } from "../services/vectordb.service";
 import env from "../config/env";
+import { db, fromJson, now } from "../db";
 
-const router = express.Router();
-
-// Ollama config
-const OLLAMA_URL = env.OLLAMA_URL || "http://localhost:11434";
-const OLLAMA_MODEL = env.OLLAMA_MODEL || "deepseek-r1:1.5b";
-
-// MongoDB Schema for saving document trees
-const documentTreeSchema = new mongoose.Schema(
-    {
-        userId: { type: String, required: true, index: true },
-        sessionId: { type: String, required: true, index: true },
-        documentId: { type: String, required: true, index: true },
-        documentName: { type: String, required: true },
-        rootNodes: { type: mongoose.Schema.Types.Mixed, required: true },
-        totalWeight: { type: Number, default: 0 },
-        totalEstimatedMinutes: { type: Number, default: 0 },
-        analyzedAt: { type: Date, default: Date.now },
-    },
-    { timestamps: true }
-);
-
-// Create unique compound index
-documentTreeSchema.index({ userId: 1, sessionId: 1, documentId: 1 }, { unique: true });
-
-const DocumentTreeModel = mongoose.model("DocumentTree", documentTreeSchema);
+const router = new Router();
 
 interface TreeNode {
     id: string;
@@ -45,7 +22,7 @@ interface TreeNode {
 
 /**
  * GET /api/document-tree/get
- * Retrieve saved document tree from MongoDB
+ * Retrieve a saved document tree
  */
 router.get("/get", async (req: Request, res: Response) => {
     try {
@@ -58,13 +35,18 @@ router.get("/get", async (req: Request, res: Response) => {
             });
         }
 
-        const savedTree = await DocumentTreeModel.findOne({
-            userId: String(userId),
-            sessionId: String(sessionId),
-            documentId: String(documentId),
-        });
+        const row = db
+            .query<{ tree_json: string; updated_at: number }, any>(
+                `SELECT tree_json, updated_at FROM document_trees
+                 WHERE user_id = $userId AND session_id = $sessionId AND document_id = $documentId`
+            )
+            .get({
+                userId: String(userId),
+                sessionId: String(sessionId),
+                documentId: String(documentId),
+            });
 
-        if (!savedTree) {
+        if (!row) {
             return res.status(404).json({
                 success: false,
                 message: "No saved tree found for this document",
@@ -74,12 +56,9 @@ router.get("/get", async (req: Request, res: Response) => {
         res.json({
             success: true,
             tree: {
-                documentId: savedTree.documentId,
-                documentName: savedTree.documentName,
-                rootNodes: savedTree.rootNodes,
-                totalWeight: savedTree.totalWeight,
-                totalEstimatedMinutes: savedTree.totalEstimatedMinutes,
-                analyzedAt: savedTree.analyzedAt,
+                documentId: String(documentId),
+                ...fromJson(row.tree_json, {}),
+                analyzedAt: new Date(row.updated_at).toISOString(),
             },
         });
     } catch (error: any) {
@@ -93,7 +72,7 @@ router.get("/get", async (req: Request, res: Response) => {
 
 /**
  * POST /api/document-tree/extract
- * Extract hierarchical knowledge tree from a document and save to MongoDB
+ * Extract a hierarchical knowledge tree from a document and save it
  */
 router.post("/extract", async (req: Request, res: Response) => {
     try {
@@ -106,19 +85,15 @@ router.post("/extract", async (req: Request, res: Response) => {
             });
         }
 
-        console.log(`🌳 Extracting knowledge tree for: ${documentName}`);
+        const collection = await chatService.getCollectionName(userId, sessionId);
+        const chunks = db
+            .query<{ content: string; fileName: string }, any>(
+                `SELECT content, file_name AS fileName FROM chunks
+                 WHERE collection = $collection AND file_id = $documentId ORDER BY id LIMIT 20`
+            )
+            .all({ collection, documentId });
 
-        // Get collection and document chunks
-        const collectionName = await chatService.getChromaCollectionName(
-            userId,
-            sessionId
-        );
-        const result = await vectorDBService.getDocumentsByFileId(
-            documentId,
-            collectionName
-        );
-
-        if (!result.documents || result.documents.length === 0) {
+        if (chunks.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: "No content found for this document",
@@ -126,12 +101,7 @@ router.post("/extract", async (req: Request, res: Response) => {
         }
 
         // Combine chunks for analysis (increased limit for better tree extraction)
-        const content = result.documents
-            .slice(0, 20)
-            .join("\n\n")
-            .substring(0, 15001);
-
-        console.log(`🤖 Analyzing document structure with AI...`);
+        const content = fitTokens(chunks.map((chunk) => chunk.content).join("\n\n").slice(0, 15001), RAG_CONSTANTS.MAX_DOC_TOK);
 
         // Enhanced prompt for hierarchical tree extraction
         const prompt = `Analyze this educational document and create a hierarchical knowledge tree structure.
@@ -182,15 +152,15 @@ Return ONLY valid JSON. Example structure (replace with ACTUAL content):
   ]
 }`;
 
-        const response = await axios.post(
-            `${OLLAMA_URL}/api/generate`,
+        const response = await http.post(
+            `${env.OLLAMA_URL}/api/generate`,
             {
-                model: OLLAMA_MODEL,
+                model: env.OLLAMA_CHAT_MODEL,
                 prompt,
                 stream: false,
-                options: { temperature: 0.5, num_predict: 4000 },
+                options: { temperature: 0.5, num_predict: 3500, num_ctx: RAG_CONSTANTS.LLM_CTX },
             },
-            { timeout: 180000 }
+            { timeout: 180000, signal: req.signal }
         );
 
         let tree: TreeNode[] = [];
@@ -216,12 +186,12 @@ Return ONLY valid JSON. Example structure (replace with ACTUAL content):
                 }
             }
         } catch (e) {
-            console.log("⚠️ AI response parse failed, generating fallback tree");
+            // Not JSON: the fallback below is used.
         }
 
         // Fallback if AI failed
         if (!Array.isArray(tree) || tree.length === 0) {
-            const docTitle = documentName
+            const docTitle = (documentName || chunks[0].fileName)
                 .replace(/\.[^.]+$/, "")
                 .replace(/[_-]/g, " ");
             tree = [
@@ -293,28 +263,33 @@ Return ONLY valid JSON. Example structure (replace with ACTUAL content):
         }
 
         // Normalize and add IDs to tree nodes
+        const text = (value: unknown): string => (typeof value === "string" ? value : "");
         const normalizeTree = (
             nodes: any[],
             parentId: string = documentId,
             depth: number = 0
         ): TreeNode[] => {
-            return nodes.slice(0, depth === 0 ? 5 : 6).map((node, idx) => {
+            return nodes.slice(0, depth === 0 ? 5 : 6).map((raw, idx) => {
+                const node = raw ?? {};
                 const nodeId = `${parentId}-${depth}-${idx}`;
                 const normalized: TreeNode = {
                     id: nodeId,
-                    title: node.title || `Section ${idx + 1}`,
-                    description: node.description || "",
-                    type: node.type || (depth === 0 ? "chapter" : "section"),
+                    // The page renders these: an object here would break it.
+                    title: text(node.title) || `Section ${idx + 1}`,
+                    description: text(node.description),
+                    type: ["chapter", "section", "topic"].includes(node.type)
+                        ? node.type
+                        : depth === 0 ? "chapter" : "section",
                     difficulty: ["easy", "medium", "hard"].includes(node.difficulty)
                         ? node.difficulty
                         : "medium",
-                    weight: Math.min(100, Math.max(1, node.weight || 20)),
+                    weight: Math.min(100, Math.max(1, Number(node.weight) || 20)),
                     estimatedMinutes: Math.min(
                         120,
-                        Math.max(5, node.estimatedMinutes || 20)
+                        Math.max(5, Number(node.estimatedMinutes) || 20)
                     ),
                     keywords: Array.isArray(node.keywords)
-                        ? node.keywords.slice(0, 5)
+                        ? node.keywords.filter(text).slice(0, 5)
                         : [],
                 };
 
@@ -350,25 +325,35 @@ Return ONLY valid JSON. Example structure (replace with ACTUAL content):
 
         const totals = calculateTotals(normalizedTree);
 
-        // Save to MongoDB (upsert)
-        await DocumentTreeModel.findOneAndUpdate(
-            { userId, sessionId, documentId },
-            {
-                userId,
-                sessionId,
-                documentId,
-                documentName,
+        // The file or chat may have been deleted while the model was working.
+        const kept = db
+            .query("SELECT 1 FROM chunks WHERE collection = $collection AND file_id = $documentId LIMIT 1")
+            .get({ collection, documentId });
+        if (!kept) {
+            return res.status(404).json({
+                success: false,
+                message: "The document was deleted",
+            });
+        }
+
+        const at = now();
+        db.query(
+            `INSERT INTO document_trees (user_id, session_id, document_id, tree_json, created_at, updated_at)
+             VALUES ($userId, $sessionId, $documentId, $tree, $at, $at)
+             ON CONFLICT (user_id, session_id, document_id)
+             DO UPDATE SET tree_json = excluded.tree_json, updated_at = excluded.updated_at`
+        ).run({
+            userId,
+            sessionId,
+            documentId,
+            tree: JSON.stringify({
+                documentName: documentName || chunks[0].fileName,
                 rootNodes: normalizedTree,
                 totalWeight: totals.totalWeight,
                 totalEstimatedMinutes: totals.totalMinutes,
-                analyzedAt: new Date(),
-            },
-            { upsert: true, new: true }
-        );
-
-        console.log(
-            `✅ Extracted and saved tree with ${normalizedTree.length} root nodes, ${totals.totalMinutes} total minutes`
-        );
+            }),
+            at,
+        });
 
         res.json({
             success: true,
@@ -377,13 +362,13 @@ Return ONLY valid JSON. Example structure (replace with ACTUAL content):
             rootNodes: normalizedTree,
             totalWeight: totals.totalWeight,
             totalEstimatedMinutes: totals.totalMinutes,
-            analyzedAt: new Date().toISOString(),
+            analyzedAt: new Date(at).toISOString(),
         });
     } catch (error: any) {
         console.error("❌ Error extracting document tree:", error.message);
         res.status(500).json({
             success: false,
-            message: error.message || "Failed to extract document tree",
+            message: publicMessage(error, "Failed to extract document tree"),
         });
     }
 });

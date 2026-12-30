@@ -1,319 +1,289 @@
-import { spawn, ChildProcess } from "child_process";
 import path from "path";
-import fs from "fs";
+import { existsSync } from "fs";
+import type { Subprocess } from "bun";
 import { env } from "../config/env";
-import { v4 as uuidv4 } from "uuid";
+import { readLines } from "../http/client";
 
 export interface NLLBTranslateOptions {
   srcLang: string; // e.g. eng_Latn
   tgtLang: string; // e.g. hin_Deva
-  batchSize?: number; // Batch size for translation (auto-detected based on CPU/GPU)
-  useCache?: boolean; // Whether to use cache (default: true)
+  /** Give up on this call. A request nobody is waiting for is never sent. */
+  signal?: AbortSignal;
 }
 
-// Pending request interface for queue
-interface PendingRequest {
-  resolve: (value: { success: boolean; translated?: string; error?: string }) => void;
-  requestId: string;
+export interface NLLBServiceOptions {
+  python?: string;
+  script?: string;
+  modelPath?: string;
+  /** Longest one request may take, start included, before the process is killed. */
+  timeoutMs?: number;
+  /** Delay before a restart, doubled after every failure up to the cap. */
+  backoffMs?: number;
+  maxBackoffMs?: number;
+  /** A restart this close is waited for. A longer delay fails the request at once. */
+  maxWaitMs?: number;
 }
 
+export type NLLBState = "disabled" | "missing" | "stopped" | "running" | "failed";
+
+interface Job {
+  payload: string;
+  resolve: (translated: string[]) => void;
+  reject: (error: Error) => void;
+  /** Already lost one process. */
+  retried?: boolean;
+  abandoned?: boolean;
+}
+
+type Server = Subprocess<"pipe", "pipe", "pipe">;
+
+const PROXY_DIR = path.resolve(import.meta.dir, "../../proxy");
+/** What nllb_model.py reads. model.bin is the large one, downloaded last. */
+const MODEL_FILES = ["shared_vocabulary.txt", "sentencepiece.bpe.model", "model.bin"];
+
+function defaultPython(): string {
+  const venv = path.join(
+    PROXY_DIR,
+    "venv",
+    process.platform === "win32" ? "Scripts/python.exe" : "bin/python"
+  );
+  return existsSync(venv) ? venv : env.PYTHON_EXECUTABLE || "python3";
+}
+
+/**
+ * Runs proxy/nllb_server.py and talks to it over stdin/stdout. The process is started
+ * by the first request and serves one at a time. Use translationService for text:
+ * this takes plain sentences.
+ */
 export class NLLBService {
-  private scriptPath: string;
-  private modelPath: string;
-  private pythonExecutable: string;
-  private pythonProcess: ChildProcess | null = null;
-  private translationCache: Map<string, string> = new Map();
-  private readonly CACHE_MAX_SIZE = 1000;
+  private readonly options: Required<NLLBServiceOptions>;
+  private server: Server | null = null;
+  private queue: Job[] = [];
+  private active: Job | null = null;
+  private timer?: ReturnType<typeof setTimeout>;
+  private failures = 0;
+  private retryAt = 0;
+  private restart?: ReturnType<typeof setTimeout>;
+  private timedOut = false;
+  private stopped = false;
 
-  // Request queue to handle concurrent translations properly
-  private requestQueue: PendingRequest[] = [];
-  private isProcessing: boolean = false;
-  private stdoutBuffer: string = "";
-
-  constructor() {
-    this.scriptPath = path.resolve(
-      __dirname,
-      "..",
-      "..",
-      "proxy",
-      "nllb_server.py"
-    );
-    this.modelPath = path.resolve(
-      __dirname,
-      "..",
-      "..",
-      "proxy",
-      "models",
-      "nllb-200-distilled-600M"
-    );
-
-    const isWindows = process.platform === "win32";
-    const venvPython = path.resolve(
-      __dirname,
-      "..",
-      "..",
-      "proxy",
-      "venv",
-      isWindows ? "Scripts" : "bin",
-      isWindows ? "python.exe" : "python"
-    );
-
-    if (fs.existsSync(venvPython)) {
-      this.pythonExecutable = venvPython;
-      console.log(`✅ Using NLLB venv Python: ${venvPython}`);
-    } else {
-      this.pythonExecutable = env.PYTHON_EXECUTABLE || "python3";
-      console.warn(`⚠️  NLLB venv not found at ${venvPython}, using ${this.pythonExecutable}`);
-    }
-
-    if (env.NLLB_ENABLED) {
-      this.startServer();
-    }
-  }
-
-  private startServer() {
-    if (this.pythonProcess) {
-      return;
-    }
-
-    const spawnEnv = {
-      ...process.env,
-      NLLB_MODEL_PATH: this.modelPath,
-      TRANSFORMERS_OFFLINE: "1",
-      HF_DATASETS_OFFLINE: "1",
-      HF_HUB_OFFLINE: "1",
+  constructor(options: NLLBServiceOptions = {}) {
+    this.options = {
+      python: options.python ?? defaultPython(),
+      script: options.script ?? path.join(PROXY_DIR, "nllb_server.py"),
+      modelPath: options.modelPath ?? path.join(PROXY_DIR, "models", "nllb-200-distilled-600M"),
+      timeoutMs: options.timeoutMs ?? 10 * 60_000,
+      backoffMs: options.backoffMs ?? 1000,
+      maxBackoffMs: options.maxBackoffMs ?? 60_000,
+      maxWaitMs: options.maxWaitMs ?? 5000,
     };
-
-    if (!fs.existsSync(this.modelPath)) {
-      console.warn(`⚠️  NLLB model directory not found at ${this.modelPath}`);
-    }
-
-    console.log("🚀 Starting NLLB-200 persistent server...");
-    this.pythonProcess = spawn(this.pythonExecutable, [this.scriptPath], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: spawnEnv,
-    });
-
-    // Handle stdout - process responses
-    this.pythonProcess.stdout.on("data", (data: Buffer) => {
-      this.handleStdout(data);
-    });
-
-    this.pythonProcess.stderr.on("data", (data: Buffer) => {
-      const msg = data.toString();
-      if (msg.includes("Loading") || msg.includes("ready") || msg.includes("error") || msg.includes("✅")) {
-        console.log(`[NLLB] ${msg.trim()}`);
-      }
-    });
-
-    this.pythonProcess.on("error", (err: Error) => {
-      console.error("❌ NLLB server error:", err);
-      this.pythonProcess = null;
-      this.rejectAllPending("NLLB server error");
-    });
-
-    this.pythonProcess.on("exit", (code: number) => {
-      console.warn(`⚠️  NLLB server exited with code ${code}`);
-      this.pythonProcess = null;
-      this.rejectAllPending("NLLB server exited");
-
-      if (env.NLLB_ENABLED) {
-        setTimeout(() => {
-          if (!this.pythonProcess) {
-            console.log("🔄 Attempting to restart NLLB server...");
-            this.startServer();
-          }
-        }, 5001);
-      }
-    });
   }
 
-  /**
-   * Handle stdout data - parse responses and resolve pending requests IN ORDER
-   */
-  private handleStdout(data: Buffer) {
-    this.stdoutBuffer += data.toString();
+  /** Known without starting the process, so a status check costs nothing. */
+  get state(): NLLBState {
+    if (!env.NLLB_ENABLED) return "disabled";
+    if (this.server) return "running";
+    if (this.missingFile()) return "missing";
+    return this.failures > 0 ? "failed" : "stopped";
+  }
 
-    // Process complete lines
-    let newlineIndex = this.stdoutBuffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = this.stdoutBuffer.slice(0, newlineIndex).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
+  /** A cut download leaves the folder there but not all of the files. */
+  private missingFile(): string | undefined {
+    return MODEL_FILES.find((file) => !existsSync(path.join(this.options.modelPath, file)));
+  }
 
-      if (line.length > 0) {
-        try {
-          const parsed = JSON.parse(line);
-
-          // Pop the first pending request (FIFO order)
-          const pending = this.requestQueue.shift();
-          if (pending) {
-            pending.resolve(parsed);
-          } else {
-            console.warn("⚠️ Received response but no pending request");
-          }
-        } catch (err) {
-          console.error("❌ Invalid JSON from NLLB server:", line.substring(0, 100));
-          // Still pop the pending request and reject it
-          const pending = this.requestQueue.shift();
-          if (pending) {
-            pending.resolve({ success: false, error: "Invalid JSON from NLLB server" });
-          }
-        }
-      }
-
-      newlineIndex = this.stdoutBuffer.indexOf("\n");
+  /** Load the model before it is needed. */
+  warm(): void {
+    if (this.state !== "stopped" && this.state !== "failed") return;
+    try {
+      this.start();
+    } catch (error) {
+      console.warn("NLLB did not start:", (error as Error).message);
     }
   }
 
-  /**
-   * Reject all pending requests (on error)
-   */
-  private rejectAllPending(errorMessage: string) {
-    while (this.requestQueue.length > 0) {
-      const pending = this.requestQueue.shift();
-      if (pending) {
-        pending.resolve({ success: false, error: errorMessage });
-      }
-    }
+  /** Stop the translation process and do not restart it. */
+  stop(): void {
+    this.stopped = true;
+    this.server?.kill();
+    this.server = null;
+    this.failAll(new Error("NLLB service stopped"));
   }
 
-  private getCacheKey(text: string, options: NLLBTranslateOptions): string {
-    const keyString = `${options.srcLang}:${options.tgtLang}:${text}`;
-    let hash = 2166136261;
-    for (let i = 0; i < keyString.length; i++) {
-      hash ^= keyString.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    const textLen = text.length;
-    const firstChar = text.charCodeAt(0) || 0;
-    const lastChar = text.charCodeAt(text.length - 1) || 0;
-    return `nllb:${Math.abs(hash >>> 0).toString(36)}:${textLen}:${firstChar}:${lastChar}`;
-  }
-
-  private manageCache(): void {
-    if (this.translationCache.size > this.CACHE_MAX_SIZE) {
-      const entriesToRemove = Math.floor(this.CACHE_MAX_SIZE * 0.2);
-      const keys = Array.from(this.translationCache.keys());
-      for (let i = 0; i < entriesToRemove; i++) {
-        this.translationCache.delete(keys[i]);
-      }
-    }
-  }
-
-  async translate(
-    text: string,
-    options: NLLBTranslateOptions
-  ): Promise<string> {
+  async translate(segments: string[], options: NLLBTranslateOptions): Promise<string[]> {
     if (!env.NLLB_ENABLED) {
       throw new Error("NLLB-200 is not enabled. Set NLLB_ENABLED=true to enable.");
     }
+    const { srcLang, tgtLang, signal } = options;
+    signal?.throwIfAborted();
 
-    // Check cache if enabled (default: true)
-    const useCache = options.useCache !== false;
-    if (useCache) {
-      const cacheKey = this.getCacheKey(text, options);
-      const cached = this.translationCache.get(cacheKey);
-      if (cached) {
-        return cached;
-      }
+    const { promise, ...settle } = Promise.withResolvers<string[]>();
+    const job: Job = {
+      // Half of an emoji, cut off somewhere, makes the tokenizer refuse the whole batch.
+      payload:
+        JSON.stringify({ segments: segments.map((s) => s.toWellFormed()), src_lang: srcLang, tgt_lang: tgtLang }) +
+        "\n",
+      ...settle,
+    };
+    const abort = () => {
+      job.abandoned = true;
+      const queued = this.queue.indexOf(job);
+      if (queued !== -1) this.queue.splice(queued, 1);
+      job.reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    this.queue.push(job);
+    this.pump();
+    try {
+      return await promise;
+    } finally {
+      signal?.removeEventListener("abort", abort);
     }
+  }
 
-    const result = await this.sendRequest(text, options);
-
-    if (!result.success || !result.translated) {
-      throw new Error(result.error || "NLLB translation failed");
+  /** Send the next queued request if the process is free. */
+  private pump(): void {
+    if (this.active || this.restart || this.queue.length === 0) return;
+    const wait = this.server ? 0 : this.retryAt - Date.now();
+    if (wait > 0 && wait <= this.options.maxWaitMs && !this.stopped) {
+      this.restart = setTimeout(() => {
+        this.restart = undefined;
+        this.pump();
+      }, wait);
+      return;
     }
-
-    // Store in cache
-    if (useCache) {
-      const cacheKey = this.getCacheKey(text, options);
-      this.translationCache.set(cacheKey, result.translated);
-      this.manageCache();
+    try {
+      const server = this.server ?? this.start();
+      this.active = this.queue.shift()!;
+      this.timedOut = false;
+      this.timer = setTimeout(() => {
+        this.timedOut = true;
+        server.kill("SIGKILL");
+      }, this.options.timeoutMs);
+      this.send(server, this.active.payload);
+    } catch (error) {
+      this.failAll(error as Error);
     }
-
-    return result.translated;
   }
 
   /**
-   * Send a translation request - uses queue for proper ordering
+   * A payload larger than the pipe buffer is written later. If the process dies
+   * first, that rejects, and an unhandled rejection would end this server.
    */
-  private async sendRequest(
-    text: string,
-    options: NLLBTranslateOptions
-  ): Promise<{ success: boolean; translated?: string; error?: string }> {
-    return new Promise((resolve) => {
-      // Ensure server is running
-      if (!this.pythonProcess) {
-        this.startServer();
-        setTimeout(() => {
-          if (!this.pythonProcess) {
-            resolve({ success: false, error: "NLLB server failed to start" });
-            return;
-          }
-          this.queueRequest(text, options, resolve);
-        }, 3000);
-        return;
-      }
-
-      this.queueRequest(text, options, resolve);
-    });
+  private send(server: Server, payload: string): void {
+    const failed = () => server.kill("SIGKILL"); // watch() then fails the job
+    for (const sent of [server.stdin.write(payload), server.stdin.flush()]) {
+      if (sent instanceof Promise) sent.catch(failed);
+    }
   }
 
-  /**
-   * Add request to queue and send to Python
-   */
-  private queueRequest(
-    text: string,
-    options: NLLBTranslateOptions,
-    resolve: (value: { success: boolean; translated?: string; error?: string }) => void
-  ) {
-    const requestId = uuidv4();
+  private start(): Server {
+    const { python, script, modelPath } = this.options;
+    if (this.stopped) throw new Error("NLLB service stopped");
+    const missing = this.missingFile();
+    if (missing) {
+      throw new Error(
+        `NLLB model not found at ${modelPath} (no ${missing}). Download it with proxy/setup_models.py.`
+      );
+    }
+    const wait = this.retryAt - Date.now();
+    if (wait > 0) {
+      throw new Error(`NLLB server failed recently, retry in ${Math.ceil(wait / 1000)}s`);
+    }
 
-    // Add to queue FIRST
-    this.requestQueue.push({ resolve, requestId });
+    console.log("Starting NLLB-200 server...");
+    try {
+      this.server = Bun.spawn([python, script], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          NLLB_MODEL_PATH: modelPath,
+        },
+      });
+    } catch (error) {
+      this.backOff();
+      throw new Error(`NLLB server failed to start: ${(error as Error).message}`);
+    }
+    void this.watch(this.server);
+    return this.server;
+  }
 
-    // Then send to Python
-    const payload = JSON.stringify({
-      text,
-      src_lang: options.srcLang,
-      tgt_lang: options.tgtLang,
-      batch_size: options.batchSize || undefined,
-    }) + "\n";
+  private async watch(server: Server): Promise<void> {
+    void (async () => {
+      // stderr must be drained or the process blocks once the pipe fills.
+      for await (const line of readLines(server.stderr)) {
+        if (/Loading|ready|error|✅/i.test(line)) console.log(`[NLLB] ${line}`);
+      }
+    })().catch(() => {});
 
     try {
-      this.pythonProcess!.stdin.write(payload);
+      for await (const line of readLines(server.stdout)) this.receive(line);
     } catch (error) {
-      // Remove from queue if send failed
-      const idx = this.requestQueue.findIndex(r => r.requestId === requestId);
-      if (idx !== -1) {
-        this.requestQueue.splice(idx, 1);
-      }
-      resolve({ success: false, error: "Failed to send to NLLB server" });
+      console.error("NLLB output error:", (error as Error).message);
+      server.kill("SIGKILL");
     }
+    const code = await server.exited;
+
+    if (this.server !== server) return;
+    this.server = null;
+    if (this.stopped) return;
+    console.warn(`NLLB server exited with code ${code}`);
+    this.backOff();
+    this.retryActive(new Error("NLLB server exited"));
   }
 
   /**
-   * Stream translation - not used by LMR but kept for compatibility
+   * The request a process died on gets one more, in a new process. A second death is
+   * taken to be its own fault, and the requests behind it carry on.
    */
-  async streamTranslate(
-    text: string,
-    options: NLLBTranslateOptions,
-    onChunk: (chunk: {
-      success: boolean;
-      type?: string;
-      index?: number;
-      total?: number;
-      translated?: string;
-      error?: string;
-    }) => void
-  ): Promise<void> {
-    // For streaming, use same queue mechanism
-    const result = await this.translate(text, options);
-    onChunk({
-      success: true,
-      type: "complete",
-      translated: result,
-    });
+  private retryActive(error: Error): void {
+    clearTimeout(this.timer);
+    const job = this.active;
+    this.active = null;
+    if (job && !job.abandoned) {
+      // One that hung would only hang again, for just as long.
+      if (job.retried || this.timedOut) job.reject(error);
+      else {
+        job.retried = true;
+        this.queue.unshift(job);
+      }
+    }
+    this.pump();
+  }
+
+  private backOff(): void {
+    const { backoffMs, maxBackoffMs } = this.options;
+    this.retryAt = Date.now() + Math.min(maxBackoffMs, backoffMs * 2 ** this.failures++);
+  }
+
+  private receive(line: string): void {
+    let reply: { success?: unknown; translated?: string[]; error?: string };
+    try {
+      reply = JSON.parse(line);
+    } catch {
+      return; // A library printing to stdout, not a reply.
+    }
+    const job = this.active;
+    if (!job || typeof reply?.success !== "boolean") return;
+
+    clearTimeout(this.timer);
+    this.active = null;
+    this.failures = 0;
+    if (reply.success && reply.translated) job.resolve(reply.translated);
+    else job.reject(new Error(reply.error || "NLLB translation failed"));
+    this.pump();
+  }
+
+  private failAll(error: Error): void {
+    clearTimeout(this.timer);
+    clearTimeout(this.restart);
+    this.restart = undefined;
+    const jobs = this.active ? [this.active, ...this.queue] : this.queue;
+    this.active = null;
+    this.queue = [];
+    for (const job of jobs) job.reject(error);
   }
 }
 

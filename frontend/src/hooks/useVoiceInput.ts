@@ -26,6 +26,7 @@ export function useVoiceInput({
     const audioChunksRef = useRef<Blob[]>([]);
     const streamRef = useRef<MediaStream | null>(null);
     const onTranscriptRef = useRef(onTranscript);
+    const isMountedRef = useRef(true);
     const onErrorRef = useRef(onError);
 
     useEffect(() => {
@@ -35,6 +36,29 @@ export function useVoiceInput({
     useEffect(() => {
         onErrorRef.current = onError;
     }, [onError]);
+
+    // Drop the recording without transcribing it and release the microphone.
+    const releaseRecorder = useCallback(() => {
+        const recorder = mediaRecorderRef.current;
+        if (recorder) {
+            // Detached first: stop() still delivers a final chunk and onstop.
+            recorder.ondataavailable = null;
+            recorder.onstop = null;
+            if (recorder.state !== "inactive") recorder.stop();
+        }
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaRecorderRef.current = null;
+        streamRef.current = null;
+        audioChunksRef.current = [];
+    }, []);
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            releaseRecorder();
+        };
+    }, [releaseRecorder]);
 
     /**
      * Start recording audio from microphone
@@ -53,6 +77,10 @@ export function useVoiceInput({
                     sampleRate: 16000,
                 },
             });
+            if (!isMountedRef.current) {
+                stream.getTracks().forEach((track) => track.stop());
+                return;
+            }
             streamRef.current = stream;
 
             // Create MediaRecorder with supported MIME type
@@ -157,21 +185,10 @@ export function useVoiceInput({
      * Cancel recording and reset state
      */
     const cancelRecording = useCallback(() => {
-        // Stop recording if active
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-            mediaRecorderRef.current.stop();
-        }
-
-        // Stop all audio tracks
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach((track) => track.stop());
-        }
-
-        // Reset state
-        audioChunksRef.current = [];
+        releaseRecorder();
         setError(null);
         setStatus("idle");
-    }, []);
+    }, [releaseRecorder]);
 
     return {
         status,

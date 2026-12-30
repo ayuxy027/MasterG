@@ -160,7 +160,7 @@ const SessionSidebar: React.FC<SessionSidebarProps> = ({
                         onChange={(e) => setEditingName(e.target.value)}
                         onBlur={() => saveRename(session.sessionId)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                             e.preventDefault();
                             saveRename(session.sessionId);
                           }

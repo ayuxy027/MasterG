@@ -13,6 +13,8 @@ const Avatar = ({ src, alt }: { src: string; alt: string }) => {
                 <img
                     src={src}
                     alt={alt}
+                    width={40}
+                    height={40}
                     draggable={false}
                     className="relative w-8 h-8 sm:w-9 sm:h-9 md:w-10 md:h-10 rounded-full border-2 border-white shadow-md select-none"
                     onError={() => setImageError(true)}
@@ -47,7 +49,7 @@ const Herobox = () => {
                     <div className="relative h-full min-h-[250px] sm:min-h-[300px] md:min-h-[400px] rounded-xl overflow-hidden border-2 border-orange-400/20 hover:border-orange-400/40 transition-all duration-300">
                         <div className="absolute inset-0 bg-gradient-to-br from-orange-500 via-orange-400 to-orange-300 z-0"></div>
                         <img
-                            src="https://images.unsplash.com/photo-1573894999291-f440466112cc?ixlib=rb-4.1.0&ixid=M3wxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHx8fA%3D%3D&auto=format&fit=crop&q=80&w=2070"
+                            src="https://images.unsplash.com/photo-1573894999291-f440466112cc?ixlib=rb-4.1.0&ixid=M3wxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHx8fA%3D%3D&auto=format&fit=crop&q=80&w=1600"
                             alt="Indian Students Learning"
                             draggable={false}
                             className="absolute inset-0 w-full h-full object-cover z-10 select-none"

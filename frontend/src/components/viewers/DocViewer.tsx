@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 
 // Import PDFViewer for displaying converted PPT previews
 import PDFViewer from './PDFViewer';
+import { sanitizeDocx } from './sanitizeDocx';
 
 interface DocViewerProps {
     url: string;
@@ -17,25 +18,20 @@ interface DocViewerProps {
  * - DOC: Falls back to download option
  */
 const DocViewer: React.FC<DocViewerProps> = ({ url, fileName }) => {
-    const [isLoading, setIsLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
+    const ext = fileName.toLowerCase().split('.').pop() || '';
+    const [isLoading, setIsLoading] = useState(ext === 'docx' || ext === 'pptx' || ext === 'ppt');
+    const [error, setError] = useState<string | null>(
+        ext === 'doc' ? 'Legacy .doc format requires Microsoft Word. Please download the file.' : null
+    );
     const [textContent, setTextContent] = useState<string | null>(null);
     const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+    const [docxBlob, setDocxBlob] = useState<Blob | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
-    const ext = fileName.toLowerCase().split('.').pop() || '';
 
-    const fetchTextContent = useCallback(async () => {
+    const fetchTextContent = useCallback(async (signal: AbortSignal) => {
         try {
-            setIsLoading(true);
-            setError(null);
-
-            const urlParts = url.split('?');
-            const baseUrl = urlParts[0];
-            const queryParams = urlParts[1] || '';
-            const textContentUrl = `${baseUrl}/text?${queryParams}`;
-
-
-            const response = await fetch(textContentUrl);
+            const [baseUrl, queryParams = ''] = url.split('?');
+            const response = await fetch(`${baseUrl}/text?${queryParams}`, { signal });
 
             if (response.ok) {
                 const data = await response.json();
@@ -47,101 +43,108 @@ const DocViewer: React.FC<DocViewerProps> = ({ url, fileName }) => {
             }
 
             setError('Preview not available for this document type. Please download to view.');
-            setIsLoading(false);
         } catch (err: unknown) {
+            if (signal.aborted) return;
             console.error('Text content fetch error:', err);
             setError('Could not load document preview');
-            setIsLoading(false);
         }
+        setIsLoading(false);
     }, [url]);
 
-    /**
-     * Try to load converted PDF preview for PPT files
-     */
-    const tryPdfPreview = useCallback(async () => {
-        try {
-            setIsLoading(true);
-            setError(null);
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
 
-            // Build preview URL: /api/files/{fileId}/preview?...
-            const urlParts = url.split('?');
-            const baseUrl = urlParts[0];
-            const queryParams = urlParts[1] || '';
-            const previewUrl = `${baseUrl}/preview?${queryParams}`;
-
-
-            // Check if preview PDF exists
-            const response = await fetch(previewUrl, { method: 'HEAD' });
-
-            if (response.ok) {
-                setPreviewPdfUrl(previewUrl);
-                setIsLoading(false);
-                return;
-            }
-
-            // No PDF preview, fall back to text content
-            await fetchTextContent();
-
-        } catch (err: unknown) {
-            console.error('Preview check error:', err);
-            // Fall back to text content
-            await fetchTextContent();
-        }
-    }, [url, fetchTextContent]);
-
-    const renderDocx = useCallback(async () => {
-        try {
-            setIsLoading(true);
-            setError(null);
-
-            const response = await fetch(url);
-            if (!response.ok) throw new Error('Failed to fetch document');
-
-            const blob = await response.blob();
-
+        /** PPT: use the converted PDF preview if there is one, else the extracted text. */
+        const tryPdfPreview = async () => {
             try {
-                const docxPreview = await import('docx-preview');
+                // Build preview URL: /api/files/{fileId}/preview?...
+                const [baseUrl, queryParams = ''] = url.split('?');
+                const previewUrl = `${baseUrl}/preview?${queryParams}`;
 
-                if (containerRef.current) {
-                    containerRef.current.innerHTML = '';
-                    await docxPreview.renderAsync(blob, containerRef.current, undefined, {
-                        className: 'docx-preview',
-                        inWrapper: true,
-                        ignoreWidth: false,
-                        ignoreHeight: false,
-                        ignoreFonts: false,
-                        breakPages: true,
-                        debug: false,
-                    });
+                const response = await fetch(previewUrl, { method: 'HEAD', signal });
+                if (response.ok) {
+                    setPreviewPdfUrl(previewUrl);
+                    setIsLoading(false);
+                    return;
                 }
+            } catch (err: unknown) {
+                if (signal.aborted) return;
+                console.error('Preview check error:', err);
+            }
+            await fetchTextContent(signal);
+        };
+
+        const fetchDocx = async () => {
+            try {
+                const response = await fetch(url, { signal });
+                if (!response.ok) throw new Error('Failed to fetch document');
+                setDocxBlob(await response.blob());
+            } catch (err: unknown) {
+                if (signal.aborted) return;
+                console.error('DOCX render error:', err);
+                setError(err instanceof Error ? err.message : 'Failed to render document');
                 setIsLoading(false);
+            }
+        };
+
+        if (ext === 'docx') {
+            fetchDocx();
+        } else if (ext === 'pptx' || ext === 'ppt') {
+            tryPdfPreview();
+        }
+
+        return () => controller.abort();
+    }, [url, ext, fetchTextContent]);
+
+    // Rendering needs the container in the DOM, so it runs as its own step after the fetch.
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!docxBlob || !container) return;
+        const controller = new AbortController();
+
+        (async () => {
+            let docxPreview: typeof import('docx-preview');
+            try {
+                docxPreview = await import('docx-preview');
             } catch (importError: unknown) {
                 console.error('docx-preview not available:', importError);
-                await fetchTextContent();
+                await fetchTextContent(controller.signal);
+                return;
             }
-        } catch (err: unknown) {
-            console.error('DOCX render error:', err);
-            setError(err instanceof Error ? err.message : 'Failed to render document');
-            setIsLoading(false);
-        }
-    }, [url, fetchTextContent]);
+            if (controller.signal.aborted) return;
 
-    useEffect(() => {
-        if (ext === 'docx') {
-            renderDocx();
-        } else if (ext === 'pptx' || ext === 'ppt') {
-            // Try PDF preview first, then fall back to text
-            tryPdfPreview();
-        } else if (ext === 'doc') {
-            setIsLoading(false);
-            setError('Legacy .doc format requires Microsoft Word. Please download the file.');
-        } else {
-            setIsLoading(false);
-        }
-    }, [url, ext, renderDocx, tryPdfPreview]);
+            try {
+                const options = {
+                    className: 'docx-preview',
+                    inWrapper: true,
+                    ignoreWidth: false,
+                    ignoreHeight: false,
+                    ignoreFonts: false,
+                    breakPages: true,
+                    debug: false,
+                    // Data URLs, not object URLs: the library never revokes the ones it creates.
+                    useBase64URL: true,
+                    // Embedded HTML would be shown in a frame that runs its scripts.
+                    renderAltChunks: false,
+                };
+                const parsed = await docxPreview.parseAsync(docxBlob, options);
+                sanitizeDocx(parsed);
+                if (controller.signal.aborted) return;
+                await docxPreview.renderDocument(parsed, container, undefined, options);
+            } catch (err: unknown) {
+                if (controller.signal.aborted) return;
+                console.error('DOCX render error:', err);
+                setError(err instanceof Error ? err.message : 'Failed to render document');
+            }
+            if (!controller.signal.aborted) setIsLoading(false);
+        })();
+
+        return () => controller.abort();
+    }, [docxBlob, fetchTextContent]);
 
     // Loading state
-    if (isLoading) {
+    if (isLoading && !docxBlob) {
         return (
             <div className="h-full flex items-center justify-center bg-gray-50">
                 <div className="text-center">
@@ -211,7 +214,12 @@ const DocViewer: React.FC<DocViewerProps> = ({ url, fileName }) => {
 
     // DOCX rendered view
     return (
-        <div className="h-full flex flex-col bg-white overflow-hidden">
+        <div className="h-full flex flex-col bg-white overflow-hidden relative">
+            {isLoading && (
+                <div className="absolute inset-0 flex items-center justify-center bg-gray-50 z-10">
+                    <div className="w-12 h-12 border-4 border-orange-400 border-t-transparent rounded-full animate-spin"></div>
+                </div>
+            )}
             {/* DOCX Preview Container - no header since modal provides one */}
             <div
                 ref={containerRef}

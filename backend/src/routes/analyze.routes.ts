@@ -1,14 +1,13 @@
-import express, { Request, Response } from "express";
-import axios from "axios";
+import { fitTokens } from "../utils/tokenCounter";
+import { RAG_CONSTANTS } from "../config/ragConstants";
+import { Request, Response, Router, publicMessage } from "../http";
+import { http } from "../http/client";
 import { chatService } from "../services/chat.service";
 import { vectorDBService } from "../services/vectordb.service";
 import env from "../config/env";
+import { db } from "../db";
 
-const router = express.Router();
-
-// Ollama config
-const OLLAMA_URL = env.OLLAMA_URL || "http://localhost:11434";
-const OLLAMA_MODEL = env.OLLAMA_MODEL || "deepseek-r1:1.5b";
+const router = new Router();
 
 /**
  * GET /api/analyze/documents
@@ -25,7 +24,7 @@ router.get("/documents", async (req: Request, res: Response) => {
             });
         }
 
-        const collectionName = await chatService.getChromaCollectionName(
+        const collectionName = await chatService.getCollectionName(
             userId as string,
             sessionId as string
         );
@@ -44,7 +43,7 @@ router.get("/documents", async (req: Request, res: Response) => {
         console.error("Error getting documents:", error);
         res.status(500).json({
             success: false,
-            message: error instanceof Error ? error.message : "Failed to get documents",
+            message: publicMessage(error, "Failed to get documents"),
         });
     }
 });
@@ -64,26 +63,23 @@ router.post("/extract-topics", async (req: Request, res: Response) => {
             });
         }
 
-        console.log(`📊 Analyzing document: ${documentName}`);
+        const collection = await chatService.getCollectionName(userId, sessionId);
+        // Only the first chunks are read, to keep within the model's context.
+        const chunks = db
+            .query<{ content: string; fileName: string }, any>(
+                `SELECT content, file_name AS fileName FROM chunks
+                 WHERE collection = $collection AND file_id = $documentId ORDER BY id LIMIT 15`
+            )
+            .all({ collection, documentId });
 
-        // Get collection and chunks
-        const collectionName = await chatService.getChromaCollectionName(userId, sessionId);
-        const result = await vectorDBService.getDocumentsByFileId(documentId, collectionName);
-
-        if (!result.documents || result.documents.length === 0) {
+        if (chunks.length === 0) {
             return res.status(404).json({
                 success: false,
                 message: "No content found for this document",
             });
         }
 
-        // Combine chunks (limit to avoid token overflow)
-        const content = result.documents
-            .slice(0, 15)
-            .join("\n\n")
-            .substring(0, 10000);
-
-        console.log(`🤖 Extracting topics with Ollama...`);
+        const content = fitTokens(chunks.map((chunk) => chunk.content).join("\n\n").slice(0, 10000), RAG_CONSTANTS.MAX_DOC_TOK);
 
         // Simple prompt for topic extraction
         const prompt = `Analyze this educational content and list the main topics/concepts.
@@ -97,15 +93,15 @@ Example: [{"title":"Topic Name","description":"Brief description","difficulty":"
 
 Return ONLY the JSON array:`;
 
-        const response = await axios.post(
-            `${OLLAMA_URL}/api/generate`,
+        const response = await http.post(
+            `${env.OLLAMA_URL}/api/generate`,
             {
-                model: OLLAMA_MODEL,
+                model: env.OLLAMA_CHAT_MODEL,
                 prompt,
                 stream: false,
-                options: { temperature: 0.7, num_predict: 2000 },
+                options: { temperature: 0.7, num_predict: 2000, num_ctx: RAG_CONSTANTS.LLM_CTX },
             },
-            { timeout: 120000 }
+            { timeout: 120000, signal: req.signal }
         );
 
         let topics = [];
@@ -122,12 +118,12 @@ Return ONLY the JSON array:`;
                 topics = JSON.parse(match[0]);
             }
         } catch (e) {
-            console.log("AI response parse failed, generating fallback topics");
+            // Not JSON: the fallback below is used.
         }
 
         // Fallback if AI failed
         if (!Array.isArray(topics) || topics.length === 0) {
-            const docTitle = documentName.replace(/\.[^.]+$/, "").replace(/[_-]/g, " ");
+            const docTitle = (documentName || chunks[0].fileName).replace(/\.[^.]+$/, "").replace(/[_-]/g, " ");
             topics = [
                 { title: `Introduction to ${docTitle}`, description: "Overview and basics", difficulty: "easy", estimatedMinutes: 15 },
                 { title: "Core Concepts", description: "Main topics covered", difficulty: "medium", estimatedMinutes: 30 },
@@ -137,15 +133,17 @@ Return ONLY the JSON array:`;
         }
 
         // Normalize topics
-        topics = topics.slice(0, 8).map((t: any, idx: number) => ({
+        topics = topics.slice(0, 8).map((raw: any, idx: number) => {
+            const t = raw ?? {};
+            return {
             id: `${documentId}-topic-${idx}`,
-            title: t.title || `Topic ${idx + 1}`,
-            description: t.description || "",
+            // The page renders these: an object here would break it.
+            title: (typeof t.title === "string" && t.title) || `Topic ${idx + 1}`,
+            description: typeof t.description === "string" ? t.description : "",
             difficulty: ["easy", "medium", "hard"].includes(t.difficulty) ? t.difficulty : "medium",
-            estimatedMinutes: Math.min(90, Math.max(10, t.estimatedMinutes || 20)),
-        }));
-
-        console.log(`✅ Extracted ${topics.length} topics`);
+            estimatedMinutes: Math.min(90, Math.max(10, Number(t.estimatedMinutes) || 20)),
+            };
+        });
 
         res.json({
             success: true,
@@ -157,7 +155,7 @@ Return ONLY the JSON array:`;
         console.error("Error extracting topics:", error.message);
         res.status(500).json({
             success: false,
-            message: error.message || "Failed to extract topics",
+            message: publicMessage(error, "Failed to extract topics"),
         });
     }
 });

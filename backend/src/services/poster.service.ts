@@ -1,12 +1,14 @@
+import { RAG_CONSTANTS } from "../config/ragConstants";
 import env from "../config/env";
-import axios from "axios";
-import * as fs from 'fs';
-import * as path from 'path';
+import { http } from "../http/client";
+import path from "path";
+import { setTimeout as sleep } from "timers/promises";
 
 interface ImageGenerationParams {
   prompt: { positive: string; negative: string };
   aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
-  sampleCount?: number;
+  /** Cancels the job, for example when the client disconnects. */
+  signal?: AbortSignal;
 }
 
 interface EnhanceQueryParams {
@@ -14,6 +16,7 @@ interface EnhanceQueryParams {
   category: string;
   language?: string;
   aspectRatio?: "1:1" | "16:9" | "9:16" | "4:3" | "3:4";
+  signal?: AbortSignal;
 }
 
 interface QueryAnalysis {
@@ -28,15 +31,24 @@ export interface ComfyPrompt {
   negative: string;
 }
 
-// Cache for enhanced prompts (30 min TTL)
-const promptCache = new Map<string, { enhanced: ComfyPrompt; timestamp: number }>();
+const COMFY_URL = "http://127.0.0.1:8188"; // Local ComfyUI
+const WORKFLOW_PATH = path.join(import.meta.dir, "../workflows/poster.json");
+/** Wait up to 5 minutes, polling once a second. */
+const MAX_ATTEMPTS = 300;
+const POLL_INTERVAL_MS = 1000;
+const COMFY_TIMEOUT_MS = 30000;
+
+// Enhanced prompts, least recently used first.
+const promptCache = new Map<string, { enhanced: ComfyPrompt; expiresAt: number }>();
 const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+const CACHE_MAX_ENTRIES = 100;
 
 export class PosterService {
   private async analyzeQuery(
     query: string,
     category: string,
-    language: string
+    language: string,
+    signal?: AbortSignal
   ): Promise<QueryAnalysis> {
     try {
       // Use Ollama/Deepseek
@@ -61,7 +73,7 @@ Return ONLY valid JSON in this exact format (no markdown, no code blocks):
 
 Be EXTREMELY specific and educational. Return ONLY the JSON:`;
 
-      const response = await axios.post(
+      const response = await http.post(
         `${ollamaUrl}/api/generate`,
         {
           model: ollamaModel,
@@ -70,11 +82,10 @@ Be EXTREMELY specific and educational. Return ONLY the JSON:`;
           options: {
             temperature: 0.4,
             num_predict: 400,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
           },
         },
-        {
-          timeout: 45001,
-        }
+        { timeout: 45001, signal }
       );
 
       if (response.data.response) {
@@ -85,6 +96,7 @@ Be EXTREMELY specific and educational. Return ONLY the JSON:`;
         }
       }
     } catch (error) {
+      signal?.throwIfAborted();
       console.error("Query analysis error (Ollama):", error);
     }
 
@@ -117,17 +129,21 @@ Be EXTREMELY specific and educational. Return ONLY the JSON:`;
       category,
       language = "English",
       aspectRatio = "1:1",
+      signal,
     } = params;
-    const cacheKey = `${query}-${category}-${language}-${aspectRatio}`;
+    const cacheKey = JSON.stringify([query, category, language, aspectRatio]);
 
-    // Check cache
     const cached = promptCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-      return cached.enhanced;
+    if (cached) {
+      promptCache.delete(cacheKey);
+      if (Date.now() < cached.expiresAt) {
+        promptCache.set(cacheKey, cached);
+        return cached.enhanced;
+      }
     }
 
     try {
-      const analysis = await this.analyzeQuery(query, category, language);
+      const analysis = await this.analyzeQuery(query, category, language, signal);
       const educationalContext = this.getEducationalContext(category, language);
 
       const ollamaUrl = env.OLLAMA_URL;
@@ -172,7 +188,7 @@ Return ONLY valid JSON:
 }
 `;
 
-      const response = await axios.post(
+      const response = await http.post(
         `${ollamaUrl}/api/generate`,
         {
           model: ollamaModel,
@@ -181,11 +197,10 @@ Return ONLY valid JSON:
           options: {
             temperature: 0.6,
             num_predict: 500,
+            num_ctx: RAG_CONSTANTS.LLM_CTX,
           },
         },
-        {
-          timeout: 45001,
-        }
+        { timeout: 45001, signal }
       );
 
       if (response.data.response) {
@@ -193,12 +208,16 @@ Return ONLY valid JSON:
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0]);
           if (parsed.positive && parsed.negative) {
-            promptCache.set(cacheKey, { enhanced: parsed, timestamp: Date.now() });
+            promptCache.set(cacheKey, { enhanced: parsed, expiresAt: Date.now() + CACHE_TTL });
+            if (promptCache.size > CACHE_MAX_ENTRIES) {
+              promptCache.delete(promptCache.keys().next().value!);
+            }
             return parsed;
           }
         }
       }
     } catch (error) {
+      signal?.throwIfAborted();
       console.error("Prompt enhancement error:", error);
     }
 
@@ -213,127 +232,135 @@ Return ONLY valid JSON:
    * Generate poster using local ComfyUI
    */
   async generateImage(params: ImageGenerationParams): Promise<string> {
-    const { prompt, aspectRatio = "1:1" } = params;
+    const { prompt, aspectRatio = "1:1", signal } = params;
+
+    // 1. Load Workflow JSON (a fresh copy, it is modified below)
+    const workflow = await Bun.file(WORKFLOW_PATH).json();
+
+    // 2. Modify Workflow (Inject Prompts & Size)
+    const POSITIVE_ID = "6";
+    const NEGATIVE_ID = "7";
+    const SEED_NODE_ID = "3";
+    const SIZE_NODE_ID = "5";
+
+    // Update Prompts
+    if (workflow[POSITIVE_ID]?.inputs) workflow[POSITIVE_ID].inputs.text = prompt.positive;
+    if (workflow[NEGATIVE_ID]?.inputs) workflow[NEGATIVE_ID].inputs.text = prompt.negative;
+
+    // Update Seed (Randomize)
+    if (workflow[SEED_NODE_ID]?.inputs) {
+      workflow[SEED_NODE_ID].inputs.seed = Math.floor(Math.random() * 1000000000000);
+    }
+
+    // Update Size based on Aspect Ratio
+    let width = 1024;
+    let height = 1024;
+    switch (aspectRatio) {
+      case "16:9": width = 1216; height = 832; break; // SDXL optimal
+      case "9:16": width = 832; height = 1216; break;
+      case "4:3": width = 1152; height = 896; break;
+      case "3:4": width = 896; height = 1152; break;
+    }
+
+    if (workflow[SIZE_NODE_ID]?.inputs) {
+      workflow[SIZE_NODE_ID].inputs.width = width;
+      workflow[SIZE_NODE_ID].inputs.height = height;
+    }
+
+    // 3. Send to ComfyUI. Not cancellable: without the id the job could not be removed.
+    signal?.throwIfAborted();
+    const queueRes = await http.post(
+      `${COMFY_URL}/prompt`,
+      { prompt: workflow },
+      { timeout: COMFY_TIMEOUT_MS }
+    );
+
+    const promptId = queueRes.data.prompt_id;
+    if (!promptId) throw new Error("Failed to queue prompt in ComfyUI");
 
     try {
-      const comfyUrl = "http://127.0.0.1:8188"; // Local ComfyUI
-
-      // 1. Load Workflow JSON
-      const workflowPath = path.join(__dirname, '../workflows/poster.json');
-      if (!fs.existsSync(workflowPath)) {
-        throw new Error("ComfyUI workflow file not found at " + workflowPath);
-      }
-      const workflowRaw = fs.readFileSync(workflowPath, 'utf8');
-      const workflow = JSON.parse(workflowRaw);
-
-      // 2. Modify Workflow (Inject Prompts & Size)
-      const POSITIVE_ID = "6";
-      const NEGATIVE_ID = "7";
-      const SEED_NODE_ID = "3";
-      const SIZE_NODE_ID = "5";
-
-      console.log("----------------------------------------");
-      console.log("🎨 Sending Prompt to ComfyUI:");
-      console.log("POSITIVE:", prompt.positive);
-      console.log("NEGATIVE:", prompt.negative);
-      console.log("----------------------------------------");
-
-      // Update Prompts
-      if (workflow[POSITIVE_ID] && workflow[POSITIVE_ID].inputs) workflow[POSITIVE_ID].inputs.text = prompt.positive;
-      if (workflow[NEGATIVE_ID] && workflow[NEGATIVE_ID].inputs) workflow[NEGATIVE_ID].inputs.text = prompt.negative;
-
-      // Update Seed (Randomize)
-      if (workflow[SEED_NODE_ID] && workflow[SEED_NODE_ID].inputs) {
-        workflow[SEED_NODE_ID].inputs.seed = Math.floor(Math.random() * 1000000000000);
-      }
-
-      // Update Size based on Aspect Ratio
-      let width = 1024;
-      let height = 1024;
-      switch (aspectRatio) {
-        case "16:9": width = 1216; height = 832; break; // SDXL optimal
-        case "9:16": width = 832; height = 1216; break;
-        case "4:3": width = 1152; height = 896; break;
-        case "3:4": width = 896; height = 1152; break;
-        default: width = 1024; height = 1024;
-      }
-
-      if (workflow[SIZE_NODE_ID] && workflow[SIZE_NODE_ID].inputs) {
-        workflow[SIZE_NODE_ID].inputs.width = width;
-        workflow[SIZE_NODE_ID].inputs.height = height;
-      }
-
-      // 3. Send to ComfyUI
-      const queueRes = await axios.post(`${comfyUrl}/prompt`, {
-        prompt: workflow
-      });
-
-      const promptId = queueRes.data.prompt_id;
-      if (!promptId) throw new Error("Failed to queue prompt in ComfyUI");
-      console.log(`ComfyUI Prompt ID: ${promptId}`);
-
-      // 4. Poll for completion
-      let isDone = false;
-      let outputFilename = "";
-      let outputSubfolder = "";
-      let outputType = "";
-
-      // Wait up to 5 minutes (300 seconds)
-      const MAX_ATTEMPTS = 300;
-      let attempts = 0;
-
-      while (!isDone && attempts < MAX_ATTEMPTS) {
-        await new Promise(r => setTimeout(r, 1000));
-        attempts++;
-
-        try {
-          const historyRes = await axios.get(`${comfyUrl}/history/${promptId}`);
-          const history = historyRes.data[promptId];
-
-          if (history && history.outputs) {
-            // Look for Saved Image output
-            for (const nodeId in history.outputs) {
-              if (history.outputs[nodeId].images && history.outputs[nodeId].images.length > 0) {
-                const img = history.outputs[nodeId].images[0];
-                outputFilename = img.filename;
-                outputSubfolder = img.subfolder;
-                outputType = img.type;
-                isDone = true;
-                break;
-              }
-            }
-          }
-        } catch (e) {
-          // Ignore polling errors
-        }
-      }
-
-      if (!outputFilename) {
-        // Double check if it's just stuck in queue
-        try {
-          const queueStatus = await axios.get(`${comfyUrl}/queue`);
-          const pending = queueStatus.data.queue_pending || [];
-          const running = queueStatus.data.queue_running || [];
-          const isPending = pending.some((x: any) => x[1] === promptId);
-          const isRunning = running.some((x: any) => x[1] === promptId);
-
-          if (isPending || isRunning) {
-            throw new Error(`ComfyUI generation is still ${isRunning ? 'running' : 'pending'} after ${MAX_ATTEMPTS} seconds. Increase timeout.`);
-          }
-        } catch (e) { }
-
-        throw new Error("ComfyUI generation timed out or failed to produce output. No history found.");
-      }
+      const image = await this.waitForImage(promptId, signal);
 
       // 5. Fetch Image
-      const viewUrl = `${comfyUrl}/view?filename=${outputFilename}&subfolder=${outputSubfolder}&type=${outputType}`;
-      const imageRes = await axios.get(viewUrl, { responseType: 'arraybuffer' });
-      const base64 = Buffer.from(imageRes.data, 'binary').toString('base64');
-
-      return base64;
+      const query = new URLSearchParams({
+        filename: image.filename,
+        subfolder: image.subfolder ?? "",
+        type: image.type ?? "output",
+      });
+      const imageRes = await http.get(`${COMFY_URL}/view?${query}`, {
+        responseType: "arraybuffer",
+        timeout: COMFY_TIMEOUT_MS,
+        signal,
+      });
+      return Buffer.from(imageRes.data).toString("base64");
     } catch (error) {
-      console.error("ComfyUI Generation Error:", error);
+      if (signal?.aborted) await this.cancelJob(promptId);
       throw error;
+    }
+  }
+
+  /** 4. Poll until the job has an output image. */
+  private async waitForImage(
+    promptId: string,
+    signal?: AbortSignal
+  ): Promise<{ filename: string; subfolder?: string; type?: string }> {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      await sleep(POLL_INTERVAL_MS, undefined, { signal });
+
+      let history: any;
+      try {
+        const res = await http.get(`${COMFY_URL}/history/${promptId}`, {
+          timeout: COMFY_TIMEOUT_MS,
+          signal,
+        });
+        history = res.data[promptId];
+      } catch (error) {
+        signal?.throwIfAborted();
+        continue; // Ignore polling errors
+      }
+
+      // Look for Saved Image output
+      for (const output of Object.values<any>(history?.outputs ?? {})) {
+        if (output.images?.length > 0 && output.images[0].filename) return output.images[0];
+      }
+      if (history?.status?.status_str === "error") {
+        throw new Error("ComfyUI generation failed. Check the ComfyUI log.");
+      }
+    }
+
+    // Double check if it's just stuck in queue
+    const state = await this.queueState(promptId);
+    if (state) {
+      throw new Error(
+        `ComfyUI generation is still ${state} after ${MAX_ATTEMPTS} seconds. Increase timeout.`
+      );
+    }
+    throw new Error("ComfyUI generation timed out or failed to produce output. No history found.");
+  }
+
+  private async queueState(promptId: string): Promise<"running" | "pending" | null> {
+    try {
+      const { data } = await http.get(`${COMFY_URL}/queue`, { timeout: COMFY_TIMEOUT_MS });
+      const has = (jobs: any[] | undefined) => !!jobs?.some((job) => job[1] === promptId);
+      if (has(data.queue_running)) return "running";
+      return has(data.queue_pending) ? "pending" : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Best effort: free the GPU when nobody is waiting for the image any more. */
+  private async cancelJob(promptId: string): Promise<void> {
+    try {
+      const options = { timeout: 5000 };
+      const state = await this.queueState(promptId);
+      if (state === "pending") {
+        await http.post(`${COMFY_URL}/queue`, { delete: [promptId] }, options);
+      } else if (state === "running") {
+        await http.post(`${COMFY_URL}/interrupt`, { prompt_id: promptId }, options);
+      }
+    } catch (error: any) {
+      console.error("Failed to cancel ComfyUI job:", error.message);
     }
   }
 
@@ -360,7 +387,8 @@ Return ONLY valid JSON:
     category: string,
     count: number = 4,
     language: string = "English",
-    aspectRatio: "1:1" | "16:9" | "9:16" | "4:3" | "3:4" = "1:1"
+    aspectRatio: "1:1" | "16:9" | "9:16" | "4:3" | "3:4" = "1:1",
+    signal?: AbortSignal
   ): Promise<Array<{ imageBase64: string; enhancedPrompt: string }>> {
     // Deepseek prompt
     const enhanced = await this.enhanceQuery({
@@ -368,6 +396,7 @@ Return ONLY valid JSON:
       category,
       language,
       aspectRatio,
+      signal,
     });
 
     // Combine for frontend display
@@ -377,27 +406,12 @@ Return ONLY valid JSON:
 
     // Serial generation for ComfyUI
     for (let i = 0; i < count; i++) {
-      const imageBase64 = await this.generateImage({ prompt: enhanced, aspectRatio });
+      const imageBase64 = await this.generateImage({ prompt: enhanced, aspectRatio, signal });
       results.push({ imageBase64, enhancedPrompt: promptDisplay });
-      // Small delay
-      if (i < count - 1) await new Promise(r => setTimeout(r, 500));
     }
 
     return results;
   }
-
-  clearExpiredCache(): void {
-    const now = Date.now();
-    for (const [key, value] of promptCache.entries()) {
-      if (now - value.timestamp > CACHE_TTL) {
-        promptCache.delete(key);
-      }
-    }
-  }
 }
 
 export const posterService = new PosterService();
-
-setInterval(() => {
-  posterService.clearExpiredCache();
-}, 30 * 60 * 1000);

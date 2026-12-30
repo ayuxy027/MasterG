@@ -22,29 +22,3 @@ export interface DocumentTree {
     totalEstimatedMinutes: number;
     analyzedAt: string;
 }
-
-export interface LearningPathItem {
-    nodeId: string;
-    nodePath: string[]; // Breadcrumb path to node
-    title: string;
-    priority: number; // Based on weight + difficulty
-    estimatedMinutes: number;
-    prerequisites?: string[]; // Node IDs that should be studied first
-}
-
-export interface LearningPlan {
-    documentId: string;
-    items: LearningPathItem[];
-    totalMinutes: number;
-    generatedAt: string;
-}
-
-// For prompt generation
-export interface StudyPromptContext {
-    nodeTitle: string;
-    nodePath: string[];
-    weight: number;
-    difficulty: string;
-    documentName: string;
-    relatedTopics?: string[];
-}

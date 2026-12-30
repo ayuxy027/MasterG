@@ -1,7 +1,4 @@
-/**
- * Language Detection Service
- * Autonomous language detection for multilingual PDF support
- */
+import { HttpStatusError } from "../http";
 
 // Supported Indian languages (22 official languages + English)
 export const SUPPORTED_LANGUAGES = {
@@ -34,122 +31,73 @@ export const SUPPORTED_LANGUAGES = {
 
 export type SupportedLanguageCode = keyof typeof SUPPORTED_LANGUAGES;
 
-interface LanguageDetectionResult {
-  language: string;
-  languageCode: SupportedLanguageCode | 'unknown';
-  confidence: number;
-  isSupported: boolean;
+const NLLB_CODES: Partial<Record<SupportedLanguageCode, string>> = {
+  as: "asm_Beng",
+  bho: "bho_Deva",
+  bn: "ben_Beng",
+  en: "eng_Latn",
+  gu: "guj_Gujr",
+  hi: "hin_Deva",
+  kn: "kan_Knda",
+  ks: "kas_Arab",
+  mai: "mai_Deva",
+  ml: "mal_Mlym",
+  mni: "mni_Beng",
+  mr: "mar_Deva",
+  ne: "npi_Deva",
+  or: "ory_Orya",
+  pa: "pan_Guru",
+  sa: "san_Deva",
+  sat: "sat_Beng", // Named after the wrong script. The model writes Ol Chiki.
+  sd: "snd_Arab",
+  ta: "tam_Taml",
+  te: "tel_Telu",
+  ur: "urd_Arab",
+};
+
+/** The usual language of each script. English covers any Latin text. */
+const SCRIPTS: [SupportedLanguageCode, RegExp][] = [
+  ["en", /[A-Za-z]/g],
+  ["hi", /[\u0900-\u097F]/g],
+  ["bn", /[\u0980-\u09FF]/g],
+  ["pa", /[\u0A00-\u0A7F]/g],
+  ["gu", /[\u0A80-\u0AFF]/g],
+  ["or", /[\u0B00-\u0B7F]/g],
+  ["ta", /[\u0B80-\u0BFF]/g],
+  ["te", /[\u0C00-\u0C7F]/g],
+  ["kn", /[\u0C80-\u0CFF]/g],
+  ["ml", /[\u0D00-\u0D7F]/g],
+  ["ur", /[\u0600-\u06FF]/g],
+];
+
+/** Common words that tell the Devanagari languages apart. */
+const DEVANAGARI_WORDS: [SupportedLanguageCode, Set<string>][] = [
+  ["hi", new Set("है हैं का की के में और से को नहीं यह था थी थे होता होती कि पर".split(" "))],
+  ["mr", new Set("आहे आहेत आणि नाही हे ते या होते होता मध्ये म्हणजे व तो ती किंवा".split(" "))],
+  ["ne", new Set("छ छन् छैन र हो हुन्छ गर्न गर्छ यो पनि भएको लागि तथा".split(" "))],
+  ["sa", new Set("अस्ति सन्ति च इति भवति एव तत् सः न अपि तु".split(" "))],
+];
+
+/** Enough to decide; a long document does not need to be read whole. */
+const SAMPLE_CHARS = 20_000;
+
+/** The entry with the highest score. The first one wins a tie. */
+function most<K, V>(entries: [K, V][], score: (value: V) => number): [K, number] {
+  return entries
+    .map(([key, value]): [K, number] => [key, score(value)])
+    .reduce((best, next) => (next[1] > best[1] ? next : best));
 }
 
 class LanguageService {
-  /**
-   * Detect language from text using simple heuristics
-   * This is a lightweight approach - for production, consider using franc or Google Cloud Translation API
-   */
-  detectLanguage(text: string): LanguageDetectionResult {
-    if (!text || text.trim().length === 0) {
-      return {
-        language: 'Unknown',
-        languageCode: 'unknown',
-        confidence: 0,
-        isSupported: false,
-      };
-    }
-
-    // Unicode range detection for Indian scripts
-    const scriptPatterns = {
-      // Devanagari (Hindi, Marathi, Sanskrit, Nepali, Konkani)
-      // Check for Devanagari characters - will return 'mr' for Marathi by default
-      mr: /[\u0900-\u097F]/,
-      // Bengali/Assamese
-      bn: /[\u0980-\u09FF]/,
-      // Gujarati
-      gu: /[\u0A80-\u0AFF]/,
-      // Gurmukhi (Punjabi)
-      pa: /[\u0A00-\u0A7F]/,
-      // Tamil
-      ta: /[\u0B80-\u0BFF]/,
-      // Telugu
-      te: /[\u0C00-\u0C7F]/,
-      // Kannada
-      kn: /[\u0C80-\u0CFF]/,
-      // Malayalam
-      ml: /[\u0D00-\u0D7F]/,
-      // Odia
-      or: /[\u0B00-\u0B7F]/,
-      // Urdu (Arabic script)
-      ur: /[\u0600-\u06FF]/,
-    };
-
-    // First, check for Devanagari and other Indian scripts
-    for (const [code, pattern] of Object.entries(scriptPatterns)) {
-      if (pattern.test(text)) {
-        // Found Indian script - high confidence this is the language
-        return {
-          language: SUPPORTED_LANGUAGES[code as SupportedLanguageCode] || 'Unknown',
-          languageCode: code as SupportedLanguageCode,
-          confidence: 0.9, // High confidence for script detection
-          isSupported: true,
-        };
-      }
-    }
-
-    // If no Indian script found, it's likely English
-    return {
-      language: 'English',
-      languageCode: 'en',
-      confidence: 0.7,
-      isSupported: true,
-    };
-  }
-
-  /**
-   * Detect dominant language from multiple chunks
-   */
-  detectDominantLanguage(texts: string[]): LanguageDetectionResult {
-    if (!texts || texts.length === 0) {
-      return {
-        language: 'Unknown',
-        languageCode: 'unknown',
-        confidence: 0,
-        isSupported: false,
-      };
-    }
-
-    // Detect language for each chunk
-    const detections = texts.map(text => this.detectLanguage(text));
-
-    // Count occurrences of each language
-    const languageCounts = new Map<string, { count: number; totalConfidence: number }>();
-
-    detections.forEach(detection => {
-      const current = languageCounts.get(detection.languageCode) || { count: 0, totalConfidence: 0 };
-      languageCounts.set(detection.languageCode, {
-        count: current.count + 1,
-        totalConfidence: current.totalConfidence + detection.confidence,
-      });
-    });
-
-    // Find dominant language
-    let dominant: { code: string; count: number; avgConfidence: number } = {
-      code: 'en',
-      count: 0,
-      avgConfidence: 0,
-    };
-
-    languageCounts.forEach((data, code) => {
-      const avgConfidence = data.totalConfidence / data.count;
-      if (data.count > dominant.count || (data.count === dominant.count && avgConfidence > dominant.avgConfidence)) {
-        dominant = { code, count: data.count, avgConfidence };
-      }
-    });
-
-    return {
-      language: SUPPORTED_LANGUAGES[dominant.code as SupportedLanguageCode] || 'Unknown',
-      languageCode: dominant.code as SupportedLanguageCode,
-      confidence: dominant.avgConfidence,
-      isSupported: true,
-    };
+  /** The main language of a text, by its script and then by its common words. */
+  detectLanguage(text: string): SupportedLanguageCode | "unknown" {
+    const sample = text.slice(0, SAMPLE_CHARS);
+    const [script, letters] = most(SCRIPTS, (letter) => sample.match(letter)?.length ?? 0);
+    if (letters === 0) return "unknown";
+    if (script === "bn" && /[\u09F0\u09F1]/.test(sample)) return "as"; // Letters Bengali lacks.
+    if (script !== "hi") return script;
+    const words = sample.split(/[^\u0900-\u0963]+/);
+    return most(DEVANAGARI_WORDS, (known) => words.filter((word) => known.has(word)).length)[0];
   }
 
   /**
@@ -160,70 +108,15 @@ class LanguageService {
   }
 
   /**
-   * Check if language is supported
-   */
-  isLanguageSupported(code: string): boolean {
-    return code in SUPPORTED_LANGUAGES;
-  }
-
-  /**
-   * Get all supported languages
-   */
-  getSupportedLanguages() {
-    return Object.entries(SUPPORTED_LANGUAGES).map(([code, name]) => ({
-      code,
-      name,
-    }));
-  }
-
-  /**
-   * Map common language names to codes
-   */
-  getLanguageCode(languageName: string): SupportedLanguageCode | null {
-    const normalized = languageName.toLowerCase();
-    
-    for (const [code, name] of Object.entries(SUPPORTED_LANGUAGES)) {
-      if (name.toLowerCase() === normalized) {
-        return code as SupportedLanguageCode;
-      }
-    }
-    
-    return null;
-  }
-
-  /**
-   * Map our internal language codes to NLLB-200 language codes (FLORES-200 format)
-   * Format: xxx_Script (e.g., hin_Deva, eng_Latn, mar_Deva)
+   * The NLLB-200 code of a language, such as hin_Deva. Throws for a language the
+   * model was not trained on: guessing would return English as a translation.
    */
   toNLLBCode(code: SupportedLanguageCode): string {
-    const map: Record<SupportedLanguageCode, string> = {
-      hi: "hin_Deva",
-      mr: "mar_Deva",
-      gu: "guj_Gujr",
-      bn: "ben_Beng",
-      ta: "tam_Taml",
-      te: "tel_Telu",
-      kn: "kan_Knda",
-      ml: "mal_Mlym",
-      pa: "pan_Guru",
-      ur: "urd_Arab",
-      or: "ory_Orya",
-      as: "asm_Beng",
-      ks: "kas_Arab",
-      kok: "kok_Deva", // approximate
-      mai: "mai_Deva",
-      mni: "mni_Mtei",
-      ne: "npi_Deva",
-      sa: "san_Deva",
-      sd: "snd_Arab",
-      sat: "sat_Olck",
-      brx: "brx_Deva",
-      doi: "doi_Deva",
-      bho: "bho_Deva",
-      en: "eng_Latn",
-    };
-
-    return map[code] || "eng_Latn";
+    if (!Object.hasOwn(NLLB_CODES, code)) {
+      const name = Object.hasOwn(SUPPORTED_LANGUAGES, code) ? SUPPORTED_LANGUAGES[code] : `"${code}"`;
+      throw new HttpStatusError(400, `Unsupported language: the translation model does not know ${name}.`);
+    }
+    return NLLB_CODES[code]!;
   }
 }
 

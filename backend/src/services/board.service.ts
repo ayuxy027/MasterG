@@ -1,425 +1,171 @@
-import mongoose, { Schema, Document } from "mongoose";
+import { db, now } from "../db";
 
-export interface BoardSessionData {
-  userId: string;
+export interface BoardSessionSummary {
   sessionId: string;
-  sessionName?: string;
-  drawingPaths: Array<{
-    points: Array<{ x: number; y: number }>;
-    color: string;
-    strokeWidth: number;
-    tool: string;
-  }>;
-  cards: Array<{
-    id: string;
-    title: string;
-    content: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }>;
-  stickyNotes: Array<{
-    id: string;
-    x: number;
-    y: number;
-    text: string;
-    color: string;
-    width: number;
-    height: number;
-    enableMarkdown?: boolean;
-    ruled?: boolean;
-    fontSize?: number;
-    fontFamily?: string;
-    isBold?: boolean;
-    isItalic?: boolean;
-    isUnderline?: boolean;
-  }>;
-  viewOffset: { x: number; y: number };
-  zoom: number;
-  createdAt: Date;
+  sessionName: string | null;
   updatedAt: Date;
+  cardCount: number;
+  stickyNoteCount: number;
+  drawingPathCount: number;
 }
 
-interface BoardSessionDocument extends Document {
-  userId: string;
-  sessionId: string;
-  sessionName?: string;
-  drawingPaths: Array<{
-    points: Array<{ x: number; y: number }>;
-    color: string;
-    strokeWidth: number;
-    tool: string;
-  }>;
-  cards: Array<{
-    id: string;
-    title: string;
-    content: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }>;
-  stickyNotes: Array<{
-    id: string;
-    x: number;
-    y: number;
-    text: string;
-    color: string;
-    width: number;
-    height: number;
-    enableMarkdown?: boolean;
-    ruled?: boolean;
-    fontSize?: number;
-    fontFamily?: string;
-    isBold?: boolean;
-    isItalic?: boolean;
-    isUnderline?: boolean;
-  }>;
-  viewOffset: { x: number; y: number };
-  zoom: number;
-  createdAt: Date;
-  updatedAt: Date;
+/** Fields of a save request. An omitted field keeps its stored value. */
+export interface BoardSessionPatch {
+  sessionName?: unknown;
+  drawingPaths?: unknown;
+  cards?: unknown;
+  stickyNotes?: unknown;
+  viewOffset?: unknown;
+  zoom?: unknown;
 }
 
-const boardSessionSchema: any = new Schema(
-  {
-    userId: {
-      type: String,
-      required: true,
-      index: true,
-    },
-    sessionId: {
-      type: String,
-      required: true,
-      index: true,
-    },
-    sessionName: {
-      type: String,
-      default: null,
-    },
-    drawingPaths: {
-      type: [
-        {
-          points: [{ x: Number, y: Number }],
-          color: String,
-          strokeWidth: Number,
-          tool: String,
-        },
-      ],
-      default: [],
-    },
-    cards: {
-      type: [
-        {
-          id: String,
-          title: String,
-          content: String,
-          x: Number,
-          y: Number,
-          width: Number,
-          height: Number,
-        },
-      ],
-      default: [],
-    },
-    stickyNotes: {
-      type: [
-        {
-          id: String,
-          x: Number,
-          y: Number,
-          text: String,
-          color: String,
-          width: Number,
-          height: Number,
-          enableMarkdown: { type: Boolean, default: false },
-          ruled: { type: Boolean, default: false },
-          fontSize: { type: Number, default: 14 },
-          fontFamily: { type: String, default: 'Inter' },
-          isBold: { type: Boolean, default: false },
-          isItalic: { type: Boolean, default: false },
-          isUnderline: { type: Boolean, default: false },
-        },
-      ],
-      default: [],
-    },
-    viewOffset: {
-      x: { type: Number, default: 0 },
-      y: { type: Number, default: 0 },
-    },
-    zoom: {
-      type: Number,
-      default: 1,
-    },
-  },
-  { timestamps: true }
-);
+interface BoardRow {
+  user_id: string;
+  session_id: string;
+  session_name: string | null;
+  drawing_json: string;
+  cards_json: string;
+  sticky_notes_json: string;
+  view_x: number;
+  view_y: number;
+  zoom: number;
+  created_at: number;
+  updated_at: number;
+}
 
-// Create unique index on userId + sessionId
-boardSessionSchema.index({ userId: 1, sessionId: 1 }, { unique: true });
+const COLUMNS = `user_id, session_id, session_name, drawing_json, cards_json,
+  sticky_notes_json, view_x, view_y, zoom, created_at, updated_at`;
 
-const BoardSessionModel =
-  (mongoose.models.BoardSession as any) ||
-  mongoose.model("BoardSession", boardSessionSchema);
+const STICKY_DEFAULTS = {
+  enableMarkdown: false,
+  ruled: false,
+  fontSize: 14,
+  fontFamily: "Inter",
+  isBold: false,
+  isItalic: false,
+  isUnderline: false,
+};
+
+/** JSON text for an array column, or null when the field was omitted. */
+function arrayColumn(name: string, value: unknown, defaults?: object): string | null {
+  if (value === undefined) return null;
+  if (value === null) return "[]";
+  if (!Array.isArray(value) || !value.every((item) => item !== null && typeof item === "object")) {
+    throw new TypeError(`${name} must be an array of objects`);
+  }
+  return JSON.stringify(defaults ? value.map((item) => ({ ...defaults, ...item })) : value);
+}
+
+function numberColumn(name: string, value: unknown, fallback: number): number | null {
+  if (value === undefined) return null;
+  if (value === null) return fallback;
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw new TypeError(`${name} must be a number`);
+  return number;
+}
+
+/**
+ * The session as the API returns it, already serialised: the stored arrays are
+ * JSON text, so they go into the response without being parsed again.
+ */
+function serialize(row: BoardRow): string {
+  const head = JSON.stringify({
+    userId: row.user_id,
+    sessionId: row.session_id,
+    sessionName: row.session_name || undefined,
+    viewOffset: { x: row.view_x, y: row.view_y },
+    zoom: row.zoom || 1,
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+  });
+  return `${head.slice(0, -1)},"drawingPaths":${row.drawing_json},"cards":${row.cards_json},"stickyNotes":${row.sticky_notes_json}}`;
+}
 
 export class BoardService {
-  /**
-   * Get or create a Board session
-   */
-  async getOrCreateSession(
-    userId: string,
-    sessionId: string
-  ): Promise<BoardSessionData> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Returning empty session.");
-        throw new Error("MongoDB not connected");
-      }
+  /** Create or update a session. Returns it as JSON text. */
+  saveSession(userId: string, sessionId: string, data: BoardSessionPatch): string {
+    const { sessionName, viewOffset } = data;
+    if (sessionName != null && typeof sessionName !== "string" && typeof sessionName !== "number") {
+      throw new TypeError("sessionName must be a string");
+    }
+    const offset = viewOffset as { x?: unknown; y?: unknown } | null | undefined;
 
-      let session = await BoardSessionModel.findOne({
+    const row = db
+      .query(
+        `INSERT INTO board_sessions (${COLUMNS})
+         VALUES ($userId, $sessionId, $name, COALESCE($drawing, '[]'), COALESCE($cards, '[]'),
+                 COALESCE($notes, '[]'), COALESCE($x, 0), COALESCE($y, 0), COALESCE($zoom, 1), $at, $at)
+         ON CONFLICT (user_id, session_id) DO UPDATE SET
+           session_name = COALESCE($name, session_name),
+           drawing_json = COALESCE($drawing, drawing_json),
+           cards_json = COALESCE($cards, cards_json),
+           sticky_notes_json = COALESCE($notes, sticky_notes_json),
+           view_x = COALESCE($x, view_x),
+           view_y = COALESCE($y, view_y),
+           zoom = COALESCE($zoom, zoom),
+           updated_at = $at
+         RETURNING ${COLUMNS}`
+      )
+      .get({
         userId,
         sessionId,
-      }).lean();
+        // An explicit null clears the name; "" reads back as no name.
+        name: sessionName === undefined ? null : String(sessionName ?? ""),
+        drawing: arrayColumn("drawingPaths", data.drawingPaths),
+        cards: arrayColumn("cards", data.cards),
+        notes: arrayColumn("stickyNotes", data.stickyNotes, STICKY_DEFAULTS),
+        x: offset === undefined ? null : numberColumn("viewOffset.x", offset?.x ?? 0, 0),
+        y: offset === undefined ? null : numberColumn("viewOffset.y", offset?.y ?? 0, 0),
+        zoom: numberColumn("zoom", data.zoom, 1),
+        at: now(),
+      }) as BoardRow;
 
-      if (!session) {
-        const newSession = await BoardSessionModel.create({
-          userId,
-          sessionId,
-          drawingPaths: [],
-          cards: [],
-          stickyNotes: [],
-          viewOffset: { x: 0, y: 0 },
-          zoom: 1,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        });
-
-        console.log(`📁 Created new Board session (${userId}/${sessionId})`);
-        session = newSession.toObject();
-      }
-
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        drawingPaths: session.drawingPaths || [],
-        cards: session.cards || [],
-        stickyNotes: session.stickyNotes || [],
-        viewOffset: session.viewOffset || { x: 0, y: 0 },
-        zoom: session.zoom || 1,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error getting/creating Board session:", error);
-      throw new Error("Failed to access Board session");
-    }
+    return serialize(row);
   }
 
-  /**
-   * Save Board session
-   */
-  async saveSession(
-    userId: string,
-    sessionId: string,
-    data: {
-      sessionName?: string;
-      drawingPaths?: Array<{
-        points: Array<{ x: number; y: number }>;
-        color: string;
-        strokeWidth: number;
-        tool: string;
-      }>;
-      cards?: Array<{
-        id: string;
-        title: string;
-        content: string;
-        x: number;
-        y: number;
-        width: number;
-        height: number;
-      }>;
-      stickyNotes?: Array<{
-        id: string;
-        x: number;
-        y: number;
-        text: string;
-        color: string;
-        width: number;
-        height: number;
-        enableMarkdown?: boolean;
-        ruled?: boolean;
-        fontSize?: number;
-        fontFamily?: string;
-        isBold?: boolean;
-        isItalic?: boolean;
-        isUnderline?: boolean;
-      }>;
-      viewOffset?: { x: number; y: number };
-      zoom?: number;
-    }
-  ): Promise<BoardSessionData> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Cannot save session.");
-        throw new Error("MongoDB not connected");
-      }
-
-      const updateData: any = {
-        updatedAt: new Date(),
-      };
-
-      if (data.sessionName !== undefined) updateData.sessionName = data.sessionName;
-      if (data.drawingPaths !== undefined) updateData.drawingPaths = data.drawingPaths;
-      if (data.cards !== undefined) updateData.cards = data.cards;
-      if (data.stickyNotes !== undefined) updateData.stickyNotes = data.stickyNotes;
-      if (data.viewOffset !== undefined) updateData.viewOffset = data.viewOffset;
-      if (data.zoom !== undefined) updateData.zoom = data.zoom;
-
-      const session = await BoardSessionModel.findOneAndUpdate(
-        { userId, sessionId },
-        updateData,
-        { upsert: true, new: true, setDefaultsOnInsert: true }
-      ).lean();
-
-      console.log(`💾 Saved Board session (${userId}/${sessionId})`);
-
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        drawingPaths: session.drawingPaths || [],
-        cards: session.cards || [],
-        stickyNotes: session.stickyNotes || [],
-        viewOffset: session.viewOffset || { x: 0, y: 0 },
-        zoom: session.zoom || 1,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error saving Board session:", error);
-      throw new Error("Failed to save Board session");
-    }
+  /** The session as JSON text, or null when it does not exist. */
+  getSession(userId: string, sessionId: string): string | null {
+    const row = db
+      .query(
+        `SELECT ${COLUMNS} FROM board_sessions
+         WHERE user_id = $userId AND session_id = $sessionId`
+      )
+      .get({ userId, sessionId }) as BoardRow | null;
+    return row && serialize(row);
   }
 
-  /**
-   * Get Board session
-   */
-  async getSession(
-    userId: string,
-    sessionId: string
-  ): Promise<BoardSessionData | null> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Cannot get session.");
-        return null;
-      }
-
-      const session = await BoardSessionModel.findOne({
-        userId,
-        sessionId,
-      }).lean();
-
-      if (!session) {
-        return null;
-      }
-
-      return {
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        drawingPaths: session.drawingPaths || [],
-        cards: session.cards || [],
-        stickyNotes: session.stickyNotes || [],
-        viewOffset: session.viewOffset || { x: 0, y: 0 },
-        zoom: session.zoom || 1,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      };
-    } catch (error) {
-      console.error("Error getting Board session:", error);
-      return null;
-    }
+  /** A user's sessions, newest first, with item counts instead of contents. */
+  getAllSessionsForUser(userId: string): BoardSessionSummary[] {
+    const rows = db
+      .query(
+        `SELECT session_id AS sessionId, session_name AS sessionName, updated_at AS updatedAt,
+                json_array_length(cards_json) AS cardCount,
+                json_array_length(sticky_notes_json) AS stickyNoteCount,
+                json_array_length(drawing_json) AS drawingPathCount
+         FROM board_sessions WHERE user_id = $userId ORDER BY updated_at DESC`
+      )
+      .all({ userId }) as Array<Omit<BoardSessionSummary, "updatedAt"> & { updatedAt: number }>;
+    return rows.map((row) => ({ ...row, updatedAt: new Date(row.updatedAt) }));
   }
 
-  /**
-   * Get all Board sessions for a user
-   */
-  async getAllSessionsForUser(userId: string): Promise<BoardSessionData[]> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Cannot get sessions.");
-        return [];
-      }
-
-      const sessions = await BoardSessionModel.find({ userId })
-        .sort({ updatedAt: -1 })
-        .lean();
-
-      return sessions.map((session) => ({
-        userId: session.userId,
-        sessionId: session.sessionId,
-        sessionName: session.sessionName || undefined,
-        drawingPaths: session.drawingPaths || [],
-        cards: session.cards || [],
-        stickyNotes: session.stickyNotes || [],
-        viewOffset: session.viewOffset || { x: 0, y: 0 },
-        zoom: session.zoom || 1,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-      }));
-    } catch (error) {
-      console.error("Error getting Board sessions:", error);
-      return [];
-    }
+  deleteSession(userId: string, sessionId: string): boolean {
+    return (
+      db
+        .query("DELETE FROM board_sessions WHERE user_id = $userId AND session_id = $sessionId")
+        .run({ userId, sessionId }).changes > 0
+    );
   }
 
-  /**
-   * Delete Board session
-   */
-  async deleteSession(userId: string, sessionId: string): Promise<boolean> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Cannot delete session.");
-        return false;
-      }
-
-      const result = await BoardSessionModel.deleteOne({ userId, sessionId });
-      console.log(`🗑️ Deleted Board session (${userId}/${sessionId})`);
-      return result.deletedCount > 0;
-    } catch (error) {
-      console.error("Error deleting Board session:", error);
-      return false;
-    }
-  }
-
-  /**
-   * Update session name
-   */
-  async updateSessionName(
-    userId: string,
-    sessionId: string,
-    sessionName: string
-  ): Promise<boolean> {
-    try {
-      if (mongoose.connection.readyState !== 1) {
-        console.warn("MongoDB not connected. Cannot update session name.");
-        return false;
-      }
-
-      const result = await BoardSessionModel.updateOne(
-        { userId, sessionId },
-        { sessionName, updatedAt: new Date() }
-      );
-
-      return result.modifiedCount > 0;
-    } catch (error) {
-      console.error("Error updating Board session name:", error);
-      return false;
-    }
+  updateSessionName(userId: string, sessionId: string, sessionName: string): boolean {
+    return (
+      db
+        .query(
+          `UPDATE board_sessions SET session_name = $sessionName, updated_at = $at
+           WHERE user_id = $userId AND session_id = $sessionId`
+        )
+        .run({ userId, sessionId, sessionName, at: now() }).changes > 0
+    );
   }
 }
 
 export const boardService = new BoardService();
-

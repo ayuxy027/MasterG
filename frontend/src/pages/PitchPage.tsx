@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BarChart, Bar, XAxis, YAxis, ResponsiveContainer, Tooltip, Cell } from 'recharts';
+import BarChart from '../components/ui/BarChart';
 import { Zap, Wrench, Brain, Database, Building2, Flame, Plus, Minus } from 'lucide-react';
 import Banner from '../components/Banner';
 import Navbar from '../components/Navbar';
@@ -143,16 +143,19 @@ const PitchPage = () => {
   const journeyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let benchmarksShown = false;
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            if (entry.target === requirementsRef.current) {
+            if (entry.target === requirementsRef.current && !benchmarksShown) {
+              benchmarksShown = true;
               // Stagger benchmark appearance
               benchmarks.forEach((_, index) => {
-                setTimeout(() => {
+                timers.push(setTimeout(() => {
                   setVisibleBenchmarks((prev) => [...prev, index]);
-                }, index * 200);
+                }, index * 200));
               });
             } else if (entry.target === resultsRef.current) {
               setShowResults(true);
@@ -174,6 +177,7 @@ const PitchPage = () => {
 
     return () => {
       observer.disconnect();
+      timers.forEach(clearTimeout);
     };
   }, []);
 
@@ -203,8 +207,10 @@ const PitchPage = () => {
         <div className="relative z-10 max-w-6xl mx-auto text-center space-y-8">
           <div className="mb-8">
             <img
-              src="/pitch/pitch.png"
+              src="/pitch/pitch.webp"
               alt="MasterG Team"
+              width={1344}
+              height={973}
               className="mx-auto rounded-2xl shadow-2xl max-w-2xl w-full h-auto object-cover"
             />
           </div>
@@ -481,7 +487,10 @@ const PitchPage = () => {
               </div>
               <div className="p-4">
                 <img
-                  src="/pitch/github.png"
+                  src="/pitch/github.webp"
+                  width={1720}
+                  height={982}
+                  loading="lazy"
                   alt="GitHub Repository Snapshot"
                   className="w-full h-auto rounded-lg"
                 />
@@ -534,6 +543,7 @@ const PitchPage = () => {
               <div className="flex flex-col items-center justify-center">
                 <img
                   src="/pitch/meme.webp"
+                  loading="lazy"
                   alt="Definitely Not"
                   className="max-w-md w-full h-auto rounded-xl shadow-xl"
                 />
@@ -640,24 +650,19 @@ const PitchPage = () => {
                     </ul>
                   </div>
                   <div className="bg-white rounded-lg p-4">
-                    <ResponsiveContainer width="100%" height={200}>
-                      <BarChart data={[
-                        { phase: 'Baseline', time: 300 },
-                        { phase: 'Phase 2', time: 240 },
-                        { phase: 'Phase 3', time: 120 },
-                        { phase: 'Phase 4', time: 90 },
-                        { phase: 'Optimized', time: 30 }
-                      ]}>
-                        <XAxis dataKey="phase" tick={{ fontSize: 11 }} />
-                        <YAxis tick={{ fontSize: 11 }} label={{ value: 'Time (s)', angle: -90, position: 'insideLeft' }} />
-                        <Tooltip formatter={(value: number | undefined) => value !== undefined ? `${value}s` : ''} />
-                        <Bar dataKey="time" radius={[8, 8, 0, 0]}>
-                          {Array.from({ length: 5 }).map((_, index) => (
-                            <Cell key={`cell-${index}`} fill={index === 4 ? '#f97316' : '#fb923c'} />
-                          ))}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <BarChart
+                      data={[
+                        { phase: 'Baseline', time: 300, fill: '#fb923c' },
+                        { phase: 'Phase 2', time: 240, fill: '#fb923c' },
+                        { phase: 'Phase 3', time: 120, fill: '#fb923c' },
+                        { phase: 'Phase 4', time: 90, fill: '#fb923c' },
+                        { phase: 'Optimized', time: 30, fill: '#f97316' },
+                      ]}
+                      label="phase"
+                      series={[{ key: 'time', name: 'Time' }]}
+                      height={170}
+                      format={(value) => `${value}s`}
+                    />
                     <p className="text-center text-xs text-gray-600 mt-2">300s → 30s (10× improvement)</p>
                   </div>
                 </div>
@@ -705,11 +710,11 @@ const PitchPage = () => {
                   <ul className="space-y-2 text-gray-700">
                     <li className="flex items-start gap-2">
                       <span className="text-orange-600 font-bold mt-1">•</span>
-                      <span><strong>Chroma DB</strong> - Local vector embeddings</span>
+                      <span><strong>SQLite vectors</strong> - Local vector embeddings</span>
                     </li>
                     <li className="flex items-start gap-2">
                       <span className="text-orange-600 font-bold mt-1">•</span>
-                      <span><strong>MongoDB</strong> - Local state management (mongosh)</span>
+                      <span><strong>SQLite</strong> - Local state management in one file</span>
                     </li>
                   </ul>
                 </div>

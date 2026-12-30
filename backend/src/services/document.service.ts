@@ -1,6 +1,5 @@
-import mongoose from "mongoose";
+import { db, now } from "../db";
 
-// File info interface for preview
 export interface FileInfo {
   fileId: string;
   fileName: string;
@@ -12,366 +11,107 @@ export interface FileInfo {
   createdAt: Date;
 }
 
-// Page-wise Document Schema - ONE document per PDF with pages array
-const pageDocumentSchema = new mongoose.Schema({
-  fileId: { type: String, required: true, unique: true, index: true },
-  fileName: { type: String, required: true },
-  mimeType: { type: String, default: "application/pdf" },
-  userId: { type: String, required: true },
-  sessionId: { type: String, required: true },
-  language: { type: String },
-  pages: [
-    {
-      pageNumber: { type: Number, required: true },
-      pageContent: { type: String, required: true },
-    },
-  ],
-  createdAt: { type: Date, default: Date.now },
+export interface DocumentPage {
+  pageNumber: number;
+  content: string;
+}
+
+interface InfoRow {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  userId: string;
+  sessionId: string;
+  pageCount: number;
+  language: string | null;
+  createdAt: number;
+}
+
+// Metadata only: page text is never read here (the count comes from the index).
+const SELECT_INFO = `
+  SELECT file_id AS fileId, file_name AS fileName, mime_type AS mimeType,
+         user_id AS userId, session_id AS sessionId, language, created_at AS createdAt,
+         (SELECT count(*) FROM document_pages p WHERE p.file_id = d.file_id) AS pageCount
+  FROM documents d`;
+
+const toInfo = (row: InfoRow): FileInfo => ({
+  ...row,
+  pageCount: row.pageCount || 1,
+  language: row.language ?? undefined,
+  createdAt: new Date(row.createdAt),
 });
-
-const PageDocument = mongoose.model("PageDocument", pageDocumentSchema);
-
-// Legacy full document schema (kept for backward compatibility)
-const documentSchema = new mongoose.Schema({
-  fileId: { type: String, required: true, unique: true },
-  fileName: { type: String, required: true },
-  mimeType: { type: String, default: "application/pdf" },
-  fullContent: { type: String, required: true },
-  userId: { type: String, required: true },
-  sessionId: { type: String, required: true },
-  language: { type: String },
-  createdAt: { type: Date, default: Date.now },
-});
-
-const Document = mongoose.model("Document", documentSchema);
 
 export class DocumentService {
   /**
-   * Store document pages as ONE document with pages array
+   * Store a document and its pages, replacing any earlier copy. Empty pages are
+   * skipped, and nothing is stored when all of them are empty. Synchronous, so
+   * it can take part in a caller's transaction.
    */
-  async storePages(
+  storePages(
     fileId: string,
     fileName: string,
-    pages: Array<{ pageNumber: number; content: string }>,
+    pages: DocumentPage[],
     userId: string,
     sessionId: string,
     language?: string,
     mimeType?: string
-  ): Promise<void> {
-    try {
-      // Validate: Don't store if no pages or all pages are empty
-      if (!pages || pages.length === 0) {
-        console.log(`⚠️  Skipping storage: No pages provided for ${fileName}`);
-        return;
-      }
+  ): void {
+    const filled = pages.filter((page) => page.content?.trim());
+    if (filled.length === 0) return;
 
-      const validPages = pages.filter(
-        (p) => p.content && p.content.trim().length > 0
-      );
-
-      if (validPages.length === 0) {
-        console.log(
-          `⚠️  Skipping storage: All pages are empty for ${fileName}`
-        );
-        return;
-      }
-
-      // Delete existing document for this fileId (in case of re-upload)
-      await PageDocument.deleteOne({ fileId });
-      // console.log(`🗑️  Cleared existing document for fileId: ${fileId}`);
-
-      // Create ONE document with pages array
-      const pageDocument = {
+    db.transaction(() => {
+      db.query("DELETE FROM documents WHERE file_id = $fileId").run({ fileId });
+      db.query(
+        `INSERT INTO documents (file_id, file_name, mime_type, user_id, session_id, language, created_at)
+         VALUES ($fileId, $fileName, $mimeType, $userId, $sessionId, $language, $createdAt)`
+      ).run({
         fileId,
         fileName,
         mimeType: mimeType || "application/pdf",
         userId,
         sessionId,
-        language,
-        pages: validPages.map((page) => ({
-          pageNumber: page.pageNumber,
-          pageContent: page.content.trim(),
-        })),
-      };
-
-      const result = await PageDocument.create(pageDocument);
-      // console.log(
-      //   `✅ Successfully stored 1 document with ${result.pages.length} pages for ${fileName}`
-      // );
-      // console.log(
-      //   `📊 Pages: ${result.pages.map((p) => p.pageNumber).join(", ")}`
-      // );
-    } catch (error: any) {
-      console.error("❌ Page storage error:", error);
-      console.error("Error details:", {
-        name: error.name,
-        message: error.message,
-        code: error.code,
+        language: language ?? null,
+        createdAt: now(),
       });
-      throw new Error(`Failed to store pages: ${error.message}`);
-    }
-  }
-
-  /**
-   * Get specific page content
-   */
-  async getPage(fileId: string, pageNumber: number): Promise<string | null> {
-    try {
-      const doc = await PageDocument.findOne({ fileId });
-      if (!doc) return null;
-
-      const page = doc.pages.find((p) => p.pageNumber === pageNumber);
-      return page?.pageContent || null;
-    } catch (error) {
-      console.error("Page retrieval error:", error);
-      return null;
-    }
-  }
-
-  /**
-   * Get all pages for a file
-   */
-  async getAllPages(
-    fileId: string
-  ): Promise<Array<{ pageNumber: number; content: string }>> {
-    try {
-      const doc = await PageDocument.findOne({ fileId });
-      if (!doc) return [];
-
-      return doc.pages
-        .sort((a, b) => a.pageNumber - b.pageNumber)
-        .map((p) => ({
-          pageNumber: p.pageNumber,
-          content: p.pageContent,
-        }));
-    } catch (error) {
-      console.error("All pages retrieval error:", error);
-      return [];
-    }
-  }
-
-  /**
-   * Get pages by fileIds (for multiple documents)
-   */
-  async getPagesByFileIds(
-    fileIds: string[]
-  ): Promise<Map<string, Array<{ pageNumber: number; content: string }>>> {
-    try {
-      const docs = await PageDocument.find({ fileId: { $in: fileIds } });
-
-      const pagesMap = new Map<
-        string,
-        Array<{ pageNumber: number; content: string }>
-      >();
-
-      docs.forEach((doc) => {
-        const pages = doc.pages
-          .sort((a, b) => a.pageNumber - b.pageNumber)
-          .map((p) => ({
-            pageNumber: p.pageNumber,
-            content: p.pageContent,
-          }));
-        pagesMap.set(doc.fileId, pages);
-      });
-
-      return pagesMap;
-    } catch (error) {
-      console.error("Pages by fileIds retrieval error:", error);
-      return new Map();
-    }
-  }
-
-  /**
-   * Legacy: Store full document content (backward compatibility)
-   */
-  async storeDocument(
-    fileId: string,
-    fileName: string,
-    fullContent: string,
-    userId: string,
-    sessionId: string,
-    language?: string,
-    mimeType?: string
-  ): Promise<void> {
-    try {
-      // Validate: Don't store if content is empty
-      if (!fullContent || fullContent.trim().length === 0) {
-        console.log(`⚠️  Skipping storage: Empty content for ${fileName}`);
-        return;
-      }
-
-      await Document.create({
-        fileId,
-        fileName,
-        mimeType: mimeType || "application/octet-stream",
-        fullContent: fullContent.trim(),
-        userId,
-        sessionId,
-        language,
-      });
-      console.log(
-        `📄 Stored full document: ${fileName} (${fullContent.length} chars)`
+      const insert = db.query(
+        `INSERT INTO document_pages (file_id, page_number, content)
+         VALUES ($fileId, $pageNumber, $content)`
       );
-    } catch (error) {
-      console.error("Document storage error:", error);
-      throw new Error("Failed to store document");
-    }
+      for (const { pageNumber, content } of filled) {
+        insert.run({ fileId, pageNumber, content: content.trim() });
+      }
+    })();
   }
 
-  /**
-   * Legacy: Get full document content by fileId
-   */
-  async getDocument(fileId: string): Promise<string | null> {
-    try {
-      const doc = await Document.findOne({ fileId });
-      return doc?.fullContent || null;
-    } catch (error) {
-      console.error("Document retrieval error:", error);
-      return null;
-    }
+  async getAllPages(fileId: string): Promise<DocumentPage[]> {
+    return db
+      .query<DocumentPage, any>(
+        `SELECT page_number AS pageNumber, content FROM document_pages
+         WHERE file_id = $fileId ORDER BY page_number`
+      )
+      .all({ fileId });
   }
 
-  /**
-   * Get full content as text for a document (for preview)
-   * Checks both PageDocument and Document collections
-   */
+  /** Text for the preview, with the page boundaries marked. */
   async getFullContent(fileId: string): Promise<string | null> {
-    try {
-      // First try PageDocument (page-wise storage)
-      const pageDoc = await PageDocument.findOne({ fileId });
-      if (pageDoc && pageDoc.pages && pageDoc.pages.length > 0) {
-        // Combine all pages into one text
-        const fullText = pageDoc.pages
-          .sort((a, b) => a.pageNumber - b.pageNumber)
-          .map((p) => p.pageContent)
-          .join("\n\n--- Page Break ---\n\n");
-        return fullText;
-      }
-
-      // Fall back to Document (legacy storage)
-      const doc = await Document.findOne({ fileId });
-      if (doc?.fullContent) {
-        return doc.fullContent;
-      }
-
-      return null;
-    } catch (error) {
-      console.error("Get full content error:", error);
-      return null;
-    }
+    const pages = await this.getAllPages(fileId);
+    return pages.map((page) => page.content).join("\n\n--- Page Break ---\n\n") || null;
   }
 
-  /**
-   * Delete document by fileId (from both PageDocument and Document collections)
-   */
-  async deleteDocument(fileId: string): Promise<void> {
-    try {
-      // Delete from PageDocument collection (page-wise storage)
-      const pageResult = await PageDocument.deleteOne({ fileId });
-      if (pageResult.deletedCount > 0) {
-        console.log(`🗑️ Deleted PageDocument for fileId: ${fileId}`);
-      }
-
-      // Delete from Document collection (legacy storage)
-      const docResult = await Document.deleteOne({ fileId });
-      if (docResult.deletedCount > 0) {
-        console.log(`🗑️ Deleted Document for fileId: ${fileId}`);
-      }
-
-      if (pageResult.deletedCount === 0 && docResult.deletedCount === 0) {
-        console.log(`ℹ️ No documents found for fileId: ${fileId}`);
-      }
-    } catch (error) {
-      console.error("Document deletion error:", error);
-      throw new Error("Failed to delete document");
-    }
+  /** Delete a document, only if it belongs to this user and session. */
+  async deleteDocument(fileId: string, userId: string, sessionId: string): Promise<void> {
+    // The pages go with it (ON DELETE CASCADE).
+    db.query(
+      `DELETE FROM documents
+       WHERE file_id = $fileId AND user_id = $userId AND session_id = $sessionId`
+    ).run({ fileId, userId, sessionId });
   }
 
-  /**
-   * Get all documents for a session
-   */
-  async getSessionDocuments(userId: string, sessionId: string): Promise<any[]> {
-    try {
-      const docs = await Document.find({ userId, sessionId });
-      return docs;
-    } catch (error) {
-      console.error("Session documents retrieval error:", error);
-      return [];
-    }
-  }
-
-  /**
-   * Get full content from multiple fileIds (combines all pages)
-   */
-  async getDocumentsByFileIds(fileIds: string[]): Promise<Map<string, string>> {
-    try {
-      // Try page-wise first
-      const pagesMap = await this.getPagesByFileIds(fileIds);
-      const contentMap = new Map<string, string>();
-
-      for (const [fileId, pages] of pagesMap.entries()) {
-        const fullContent = pages
-          .sort((a, b) => a.pageNumber - b.pageNumber)
-          .map((p) => p.content)
-          .join("\n\n");
-        contentMap.set(fileId, fullContent);
-      }
-
-      // Fallback to legacy full documents if no pages found
-      if (contentMap.size === 0) {
-        const docs = await Document.find({ fileId: { $in: fileIds } });
-        docs.forEach((doc) => {
-          contentMap.set(doc.fileId, doc.fullContent);
-        });
-      }
-
-      return contentMap;
-    } catch (error) {
-      console.error("Documents retrieval error:", error);
-      return new Map();
-    }
-  }
-
-  /**
-   * Get file info by fileId (for preview)
-   */
   async getFileInfo(fileId: string): Promise<FileInfo | null> {
-    try {
-      // Try page-wise document first
-      const pageDoc = await PageDocument.findOne({ fileId });
-      if (pageDoc) {
-        return {
-          fileId: pageDoc.fileId,
-          fileName: pageDoc.fileName,
-          mimeType: (pageDoc as any).mimeType || "application/pdf",
-          userId: pageDoc.userId,
-          sessionId: pageDoc.sessionId,
-          pageCount: pageDoc.pages?.length || 1,
-          language: pageDoc.language,
-          createdAt: pageDoc.createdAt,
-        };
-      }
-
-      // Fallback to legacy document
-      const doc = await Document.findOne({ fileId });
-      if (doc) {
-        return {
-          fileId: doc.fileId,
-          fileName: doc.fileName,
-          mimeType: (doc as any).mimeType || "application/pdf",
-          userId: doc.userId,
-          sessionId: doc.sessionId,
-          pageCount: 1,
-          language: doc.language,
-          createdAt: doc.createdAt,
-        };
-      }
-
-      return null;
-    } catch (error) {
-      console.error("Get file info error:", error);
-      return null;
-    }
+    const row = db
+      .query<InfoRow, any>(`${SELECT_INFO} WHERE file_id = $fileId`)
+      .get({ fileId });
+    return row ? toInfo(row) : null;
   }
 }
 

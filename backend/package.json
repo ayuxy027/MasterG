@@ -2,41 +2,27 @@
   "name": "backend",
   "version": "1.0.0",
   "description": "",
-  "main": "dist/index.js",
+  "main": "src/index.ts",
   "scripts": {
-    "start": "node dist/index.js",
-    "dev": "nodemon src/index.ts",
-    "build": "tsc",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "bun src/index.ts",
+    "dev": "bun --watch src/index.ts",
+    "setup:ocr": "bun src/setupOcr.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "axios": "^1.13.2",
-    "chromadb": "^3.2.0",
-    "cors": "^2.8.5",
-    "dotenv": "^17.2.3",
-    "express": "^5.2.1",
-    "mammoth": "^1.11.0",
-    "mongoose": "^9.0.2",
-    "multer": "^2.0.2",
-    "officeparser": "^5.2.2",
-    "pdf-lib": "^1.17.1",
-    "pdf-parse": "^2.4.5",
-    "pdfjs-dist": "^5.4.449",
     "tesseract.js": "^7.0.0",
-    "tiktoken": "^1.0.22",
-    "uuid": "^13.0.0"
+    "unpdf": "^1.4.0"
   },
   "devDependencies": {
-    "@types/cors": "^2.8.19",
-    "@types/express": "^5.0.6",
-    "@types/multer": "^2.0.0",
-    "@types/node": "^25.0.3",
-    "@types/uuid": "^11.0.0",
-    "nodemon": "^3.1.11",
-    "ts-node": "^10.9.2",
-    "typescript": "^5.9.3"
+    "@types/bun": "latest",
+    "typescript": "^7.1.2"
+  },
+  "type": "module",
+  "engines": {
+    "bun": ">=1.5.0"
   }
 }

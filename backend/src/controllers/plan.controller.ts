@@ -1,4 +1,4 @@
-import { Request, Response } from "express";
+import { Request, Response, publicMessage } from "../http";
 import { planService } from "../services/plan.service";
 
 export class PlanController {
@@ -11,17 +11,17 @@ export class PlanController {
                 return;
             }
 
-            const plan = await planService.generatePlan(userId, sessionId);
+            const plan = await planService.generatePlan(userId, sessionId, req.signal);
 
             res.status(200).json({
                 success: true,
                 plan
             });
         } catch (error: any) {
-            console.error("Plan controller error:", error);
+            console.error("Plan controller error:", error.message);
             res.status(500).json({
                 success: false,
-                error: error.message
+                error: publicMessage(error)
             });
         }
     }
@@ -46,13 +46,13 @@ export class PlanController {
             res.status(200).json({
                 success: true,
                 plan: planDoc.generatedPlan,
-                translations: planDoc.translations ? Object.fromEntries(planDoc.translations) : {},
+                translations: planDoc.translations,
                 createdAt: planDoc.createdAt
             });
         } catch (error: any) {
             res.status(500).json({
                 success: false,
-                error: error.message
+                error: publicMessage(error)
             });
         }
     }
@@ -66,17 +66,17 @@ export class PlanController {
                 return;
             }
 
-            const optimizedPrompt = await planService.optimizeStudyPrompt(topic, context || "", documentId || "", grade);
+            const optimizedPrompt = await planService.optimizeStudyPrompt(topic, context || "", documentId || "", grade, req.signal);
 
             res.status(200).json({
                 success: true,
                 optimizedPrompt
             });
         } catch (error: any) {
-            console.error("Prompt optimization error:", error);
+            console.error("Prompt optimization error:", error.message);
             res.status(500).json({
                 success: false,
-                error: error.message
+                error: publicMessage(error)
             });
         }
     }
@@ -90,17 +90,17 @@ export class PlanController {
                 return;
             }
 
-            const translatedPlan = await planService.translatePlan(userId, sessionId, targetLang);
+            const translatedPlan = await planService.translatePlan(userId, sessionId, targetLang, req.signal);
 
             res.status(200).json({
                 success: true,
                 translatedPlan
             });
         } catch (error: any) {
-            console.error("Plan translation error:", error);
-            res.status(500).json({
+            console.error("Plan translation error:", error.message);
+            res.status(error.statusCode || 500).json({
                 success: false,
-                error: error.message
+                error: publicMessage(error)
             });
         }
     }

@@ -62,13 +62,6 @@ export interface LMRGenerateResponse<T> {
   data: T;
 }
 
-export interface LMRAllContent {
-  summary: LMRSummary;
-  questions: LMRQuestion[];
-  quiz: LMRQuiz[];
-  recallNotes: LMRRecallNote[];
-}
-
 export interface LMRHistory {
   _id: string;
   fileId: string;
@@ -240,63 +233,6 @@ export class LMRApi {
     }
   }
 
-  static async generateAllContent(
-    fileId: string,
-    language: string = "english"
-  ): Promise<LMRAllContent> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/lmr/generate/all`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ fileId, language }),
-      });
-
-      const result: LMRGenerateResponse<LMRAllContent> =
-        await this.handleResponse(response);
-      return result.data;
-    } catch (error) {
-      console.error("Generate all content error:", error);
-      throw error;
-    }
-  }
-
-  static async downloadPDF(
-    fileId: string,
-    language: string = "english",
-    fileName: string = "LMR-Notes"
-  ): Promise<Blob> {
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/lmr/download/pdf`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ fileId, language, fileName }),
-      });
-
-      if (!response.ok) {
-        let errorMessage = `Failed to download PDF: ${response.status} ${response.statusText}`;
-        try {
-          const contentType = response.headers.get("content-type");
-          if (contentType && contentType.includes("application/json")) {
-            const error = await response.json();
-            errorMessage = error.error || error.message || errorMessage;
-          }
-        } catch (e) {
-          console.error("Error parsing PDF download error:", e);
-        }
-        throw new Error(errorMessage);
-      }
-
-      return response.blob();
-    } catch (error) {
-      console.error("Download PDF error:", error);
-      throw error;
-    }
-  }
-
   static async getHistory(
     userId?: string,
     sessionId?: string,
@@ -378,25 +314,6 @@ export class LMRApi {
       console.error("Translation error:", error);
       throw error;
     }
-  }
-
-  static getSupportedLanguages(): Array<{ code: string; name: string }> {
-    return [
-      { code: "en", name: "English" },
-      { code: "hi", name: "Hindi" },
-      { code: "mr", name: "Marathi" },
-      { code: "gu", name: "Gujarati" },
-      { code: "bn", name: "Bengali" },
-      { code: "ta", name: "Tamil" },
-      { code: "te", name: "Telugu" },
-      { code: "kn", name: "Kannada" },
-      { code: "ml", name: "Malayalam" },
-      { code: "pa", name: "Punjabi" },
-      { code: "ur", name: "Urdu" },
-      { code: "or", name: "Odia" },
-      { code: "as", name: "Assamese" },
-      { code: "ne", name: "Nepali" },
-    ];
   }
 }
 

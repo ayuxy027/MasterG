@@ -1,3 +1,4 @@
+// Bodo, Dogri and Konkani are missing: NLLB-200 cannot translate into them.
 export const INDIAN_LANGUAGES = [
     { code: 'hi', name: 'Hindi' },
     { code: 'mr', name: 'Marathi' },
@@ -12,15 +13,12 @@ export const INDIAN_LANGUAGES = [
     { code: 'or', name: 'Odia' },
     { code: 'as', name: 'Assamese' },
     { code: 'ks', name: 'Kashmiri' },
-    { code: 'kok', name: 'Konkani' },
     { code: 'mai', name: 'Maithili' },
     { code: 'mni', name: 'Manipuri' },
     { code: 'ne', name: 'Nepali' },
     { code: 'sa', name: 'Sanskrit' },
     { code: 'sd', name: 'Sindhi' },
     { code: 'sat', name: 'Santali' },
-    { code: 'brx', name: 'Bodo' },
-    { code: 'doi', name: 'Dogri' },
     { code: 'en', name: 'English' },
 ];
 

@@ -1,139 +1,67 @@
-"""
-MasterG model setup script for translation models.
+"""Downloads the NLLB-200 translation model once. After that, translation works offline.
 
-This script downloads translation models ONCE from Hugging Face Hub
-and saves them locally to backend/proxy/models/. After this initial download,
-the models run completely offline with no internet connection required.
+  cd backend/proxy
+  python3 -m venv venv
+  venv/bin/pip install -r requirements.txt
+  venv/bin/python setup_models.py
 
-IMPORTANT: This is a ONE-TIME setup. Once downloaded, the models are stored
-locally and will run completely offline.
-
-Usage (from backend/proxy/):
-  source venv/bin/activate
-  python setup_models.py
-
-Requirements:
-  - Internet connection (for initial download only)
-  - Hugging Face account
-  - huggingface-cli login (if models are gated)
+It is facebook/nllb-200-distilled-600M converted to int8 for CTranslate2: 630 MB instead
+of 2.4 GB, with no need for PyTorch. The model's licence (CC-BY-NC 4.0) does not allow
+commercial use.
 """
 
-import os
+import hashlib
+import sys
+import urllib.request
 from pathlib import Path
 
-from huggingface_hub import snapshot_download  # type: ignore
-from transformers import AutoModelForSeq2SeqLM, AutoTokenizer  # type: ignore
-import torch  # type: ignore
+# A fixed revision, so an upload to the repository cannot change what is installed.
+SOURCE = (
+  "https://huggingface.co/JustFrederik/nllb-200-distilled-600M-ct2-int8/resolve/"
+  "302d78f00e6fdb50a1064059df7c392b735e9d05/"
+)
+FILES = {
+  "config.json": "0c2f6fa2057c7264d052fb4a62ba3476eeae70487acddfa8e779a53a00cbf44c",
+  "shared_vocabulary.txt": "a132a83330f45514c2476eb81d1d69b3c41762264d16ce0a7ea982e5d6c728e5",
+  "sentencepiece.bpe.model": "14bb8dfb35c0ffdea7bc01e56cea38b9e3d5efcdcb9c251d6b40538e1aab555a",
+  "model.bin": "ed1beaf75134de7505315a5223162f56acff397eff6b50638a500d3936fe707b",
+}
+DEFAULT_TARGET = Path(__file__).resolve().parent / "models" / "nllb-200-distilled-600M"
 
 
-BASE_DIR = Path(__file__).resolve().parent
-MODELS_DIR = Path(os.environ.get("NLLB_MODELS_DIR", BASE_DIR / "models")).expanduser().resolve()
-DEFAULT_MODEL_SUBDIR = "nllb-200-distilled-600M"
-NLLB_MODEL_ID = "facebook/nllb-200-distilled-600M"
-NLLB_MODEL_PATH = Path(
-  os.environ.get("NLLB_MODEL_PATH", MODELS_DIR / DEFAULT_MODEL_SUBDIR)
-).expanduser().resolve()
-REQUIRED_FILES = [
-  "config.json",
-  "tokenizer.json",
-  "sentencepiece.bpe.model",
-]
-WEIGHT_FILES = ["pytorch_model.bin", "model.safetensors"]
+def digest(path: Path) -> str:
+  sha256 = hashlib.sha256()
+  with path.open("rb") as file:
+    while chunk := file.read(1 << 20):
+      sha256.update(chunk)
+  return sha256.hexdigest()
 
 
-def setup_nllb() -> None:
-  """Download NLLB-200 model if not already present"""
-  print()
-  print("Setting up NLLB-200 for MasterG...")
-  print("⚠️  ONE-TIME DOWNLOAD: This requires internet connection.")
-  print("   After download, the model runs completely offline.")
-  print()
-  
-  print(f"Target directory: {NLLB_MODEL_PATH}")
-  print(f"Downloading NLLB-200 model: {NLLB_MODEL_ID}")
-  print("   This may take a few minutes (~2.4GB download)...")
-  print("   Files will be stored locally for fully offline use.")
-  
-  try:
-    NLLB_MODEL_PATH.mkdir(parents=True, exist_ok=True)
-    
-    # Use snapshot_download to place all artifacts in our local directory
-    print("   Downloading snapshot to local directory...")
-    snapshot_download(
-      repo_id=NLLB_MODEL_ID,
-      local_dir=NLLB_MODEL_PATH,
-      local_dir_use_symlinks=False,
-      allow_patterns="*",
-    )
-    print("   ✅ Snapshot downloaded")
-    
-    # Validate required files exist
-    missing = [
-      fname for fname in REQUIRED_FILES if not (NLLB_MODEL_PATH / fname).exists()
-    ]
-    if not any((NLLB_MODEL_PATH / fname).exists() for fname in WEIGHT_FILES):
-      missing.append("pytorch_model.bin or model.safetensors")
-    if missing:
-      raise FileNotFoundError(
-        f"Missing required files in {NLLB_MODEL_PATH}: {', '.join(missing)}"
-      )
-    
-    # Quick load/verify from local path
-    print("   Verifying tokenizer/model load from local path...")
-    tokenizer = AutoTokenizer.from_pretrained(
-      NLLB_MODEL_PATH,
-      trust_remote_code=True,
-      local_files_only=True,
-    )
-    model = AutoModelForSeq2SeqLM.from_pretrained(
-      NLLB_MODEL_PATH,
-      trust_remote_code=True,
-      local_files_only=True,
-    )
-    _ = tokenizer("hello")  # simple smoke test
-    _ = model.to("meta")  # lightweight check (keeps memory low)
-    print("   ✅ Local load verified (offline ready)")
-    
-    print(f"✅ NLLB-200 model stored locally at {NLLB_MODEL_PATH}")
-    print("   The model will be loaded strictly from disk (no network).")
-    
-  except Exception as e:
-    print()
-    print(f"❌ NLLB-200 download failed: {e}")
-    print()
-    print("Troubleshooting:")
-    print("1. Check internet connection")
-    print("2. Ensure transformers library is installed: pip install transformers")
-    print("3. For gated models, run: huggingface-cli login")
-    raise
-
-
-def setup_models() -> None:
-  """Download NLLB-200 translation model"""
-  MODELS_DIR.mkdir(parents=True, exist_ok=True)
-  
-  print("=" * 60)
-  print("MasterG Translation Model Setup (NLLB-200)")
-  print("=" * 60)
-  print()
-  
-  # Setup NLLB-200 (only translation model)
-  try:
-    setup_nllb()
-  except Exception as e:
-    print(f"❌ NLLB-200 setup failed: {e}")
-    raise
-  
-  print()
-  print("=" * 60)
-  print("✅ MasterG model setup complete!")
-  print("=" * 60)
-  print()
-  print("NLLB-200 is now cached and will run offline.")
-  print("This is the only translation model used by MasterG.")
+def download(target: Path) -> None:
+  target.mkdir(parents=True, exist_ok=True)
+  for name, expected in FILES.items():
+    path = target / name
+    if path.exists() and digest(path) == expected:
+      print(f"{name}: already here")
+      continue
+    # Renamed only when complete, so a cut download is never mistaken for the model.
+    part = path.with_name(name + ".part")
+    with urllib.request.urlopen(SOURCE + name, timeout=60) as response, part.open("wb") as file:
+      total = int(response.headers.get("Content-Length", 0))
+      done = 0
+      while chunk := response.read(1 << 20):
+        file.write(chunk)
+        done += len(chunk)
+        if total and sys.stdout.isatty():
+          print(f"\r{name}: {done * 100 // total}%", end="", flush=True)
+    if digest(part) != expected:
+      part.unlink()
+      raise SystemExit(f"{name}: the download is damaged. Run this again.")
+    part.replace(path)
+    print(f"\r{name}: done ")
 
 
 if __name__ == "__main__":
-  setup_models()
-
-
+  target = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_TARGET
+  download(target)
+  print(f"NLLB-200 is ready in {target}")

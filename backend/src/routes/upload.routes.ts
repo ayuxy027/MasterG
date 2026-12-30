@@ -1,9 +1,9 @@
-import { Router } from "express";
-import { upload } from "../middleware/multer.middleware";
+import { Router } from "../http";
+import { uploadDocument } from "../middleware/upload.middleware";
 import { uploadController } from "../controllers/upload.controller";
 import { asyncHandler } from "../middleware/error.middleware";
 
-const router = Router();
+const router = new Router();
 
 /**
  * POST /api/upload
@@ -11,7 +11,7 @@ const router = Router();
  */
 router.post(
   "/",
-  upload.single("file"),
+  uploadDocument,
   asyncHandler(uploadController.uploadFile.bind(uploadController))
 );
 

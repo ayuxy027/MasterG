@@ -1,7 +1,9 @@
+import { fitTokens } from "../utils/tokenCounter";
+import { RAG_CONSTANTS } from "../config/ragConstants";
 import { ollamaChatService } from "./ollamaChat.service";
 import { vectorDBService } from "./vectordb.service";
 import { documentService } from "./document.service";
-import { nllbService } from "./nllb.service";
+import { translationService } from "./translation.service";
 import { languageService, SupportedLanguageCode } from "./language.service";
 import { LanguageCode, SUPPORTED_LANGUAGES } from "../config/constants";
 import { env } from "../config/env";
@@ -70,7 +72,6 @@ interface CompressedContext {
   keyFacts: string[];
   importantConcepts: string[];
   relevantExamples?: string[];
-  pageReferences?: { topic: string; page: number }[];
 }
 
 /**
@@ -78,17 +79,94 @@ interface CompressedContext {
  */
 interface DocumentMetrics {
   wordCount: number;
-  charCount: number;
-  pageCount: number;
-  paragraphCount: number;
   estimatedTopics: number;
   contentDensity: "light" | "medium" | "dense";
-  // Dynamic quantities based on document analysis
-  recommendedConceptCount: number; // 5-15 based on content
-  recommendedRecallTopicCount: number; // 6-15 based on content
+  recommendedRecallTopicCount: number; // 10-15 based on content
   recommendedQuestionCount: number; // 10-15 based on content
-  recommendedQuizCount: number; // 10-15 based on content
 }
+
+export interface LMRDocument {
+  fullContent: string;
+  pages: number;
+}
+
+export interface LMRContent {
+  summary: LMRSummary;
+  questions: LMRQuestion[];
+  quiz: LMRQuiz[];
+  recallNotes: LMRRecallNote[];
+}
+
+/** Translates one string of a single request. */
+type Translate = (text: string) => Promise<string>;
+
+const IMPORTANT_CONCEPT_COUNT = 8;
+
+// Models put objects, lists or nothing where text belongs. The page cannot
+// render an object, and whatever is returned here is cached.
+function asText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(asText).filter(Boolean).join(" ");
+  if (!value || typeof value !== "object") return "";
+  const item = value as Record<string, unknown>;
+  return asText(
+    item.text ?? item.content ?? item.point ?? item.fact ?? item.value ?? item.name ?? item.description
+  );
+}
+
+const asList = (value: unknown): any[] =>
+  Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+
+const asTexts = (value: unknown): string[] => asList(value).map(asText).filter(Boolean);
+
+const asDifficulty = (value: unknown): "Easy" | "Medium" | "Hard" =>
+  value === "Easy" || value === "Hard" ? value : "Medium";
+
+/** The model may give the index, the letter or the text of the right option. */
+function answerIndex(answer: unknown, options: string[]): number | undefined {
+  const given = asText(answer).trim().toLowerCase();
+  if (!given) return;
+  let index = /^\d+$/.test(given)
+    ? Number(given)
+    : options.findIndex((option) => option.trim().toLowerCase() === given);
+  if (index === -1) {
+    const letter = /^(?:option\s*)?\(?([a-d])(?:$|[).:])/.exec(given)?.[1];
+    if (letter) index = letter.charCodeAt(0) - 97;
+  }
+  return index >= 0 && index < options.length ? index : undefined;
+}
+
+/** A reply with no usable item is asked for again, like one that is not JSON. */
+function nonEmpty<T>(items: T[]): T[] {
+  if (items.length === 0) throw new Error("The reply had no usable items");
+  return items;
+}
+
+/**
+ * Accepts a language code ("hi") or name ("hindi"), as clients send both.
+ */
+export function resolveLanguageName(language: string): string {
+  const wanted = String(language).toLowerCase();
+  const match = Object.entries(SUPPORTED_LANGUAGES).find(
+    ([code, name]) => code === wanted || name.toLowerCase() === wanted
+  );
+  return match ? match[1] : SUPPORTED_LANGUAGES.en;
+}
+
+const legacySummaryText = (
+  introduction: string,
+  points: string[],
+  conclusion: string
+): string =>
+  `${introduction} \n\n${points.map((p) => `• ${p}`).join("\n")} \n\n${conclusion} `;
+
+/** Parse as written first: the repairs below can alter text inside strings. */
+const PYTHON_LITERALS: Record<string, string> = {
+  None: "null",
+  True: "true",
+  False: "false",
+};
 
 export class LMRService {
   /**
@@ -102,16 +180,11 @@ export class LMRService {
     cleaned = cleaned.replace(/```json\s*/g, "");
     cleaned = cleaned.replace(/```\s*/g, "");
 
-    // Replace Python-style None with null (multiple patterns)
-    cleaned = cleaned.replace(/:\s*None\s*([,\}\]])/g, ": null$1");
-    cleaned = cleaned.replace(/\[\s*None\s*([,\]])/g, "[null$1");
-    cleaned = cleaned.replace(/,\s*None\s*([,\}\]])/g, ", null$1");
-
-    // Replace Python-style True/False with lowercase
-    cleaned = cleaned.replace(/:\s*True\s*([,\}\]])/g, ": true$1");
-    cleaned = cleaned.replace(/:\s*False\s*([,\}\]])/g, ": false$1");
-    cleaned = cleaned.replace(/,\s*True\s*([,\}\]])/g, ", true$1");
-    cleaned = cleaned.replace(/,\s*False\s*([,\}\]])/g, ", false$1");
+    // Replace Python-style None/True/False with JSON literals
+    cleaned = cleaned.replace(
+      /([:\[,]\s*)(None|True|False)(?=\s*[,}\]])/g,
+      (_, before, word) => before + PYTHON_LITERALS[word]
+    );
 
     // Remove trailing commas before closing brackets/braces (multiple passes)
     // This needs to run multiple times to handle nested structures
@@ -140,139 +213,71 @@ export class LMRService {
    * Handles truncated responses, trailing text, and malformed structures
    */
   private extractAndParseJSON(response: string, isArray: boolean = false): any {
-    try {
-      // Remove DeepSeek thinking tags if present
-      let cleanedResponse = response.replace(/<think>[\s\S]*?<\/think>/g, "");
-
-      // Remove any text before the JSON starts
-      const jsonStartChar = isArray ? "[" : "{";
-      const jsonStartIndex = cleanedResponse.indexOf(jsonStartChar);
-      if (jsonStartIndex === -1) {
-        throw new Error(
-          `No JSON ${isArray ? "array" : "object"} found in response`
-        );
-      }
-      cleanedResponse = cleanedResponse.substring(jsonStartIndex);
-
-      // Find the proper end of JSON by counting brackets
-      const openChar = isArray ? "[" : "{";
-      const closeChar = isArray ? "]" : "}";
-      let depth = 0;
-      let inString = false;
-      let escapeNext = false;
-      let jsonEndIndex = -1;
-
-      for (let i = 0; i < cleanedResponse.length; i++) {
-        const char = cleanedResponse[i];
-
-        if (escapeNext) {
-          escapeNext = false;
-          continue;
-        }
-
-        if (char === "\\") {
-          escapeNext = true;
-          continue;
-        }
-
-        if (char === '"') {
-          inString = !inString;
-          continue;
-        }
-
-        if (!inString) {
-          if (char === openChar) {
-            depth++;
-          } else if (char === closeChar) {
-            depth--;
-            if (depth === 0) {
-              jsonEndIndex = i + 1;
-              break;
-            }
-          }
-        }
-      }
-
-      let jsonStr: string;
-
-      if (jsonEndIndex === -1) {
-        // JSON is truncated - try to repair by closing open brackets
-        console.warn("⚠️ JSON appears truncated, attempting repair...");
-        jsonStr = cleanedResponse;
-
-        // Count unclosed brackets
-        let openBraces = 0;
-        let openBrackets = 0;
-        inString = false;
-        escapeNext = false;
-
-        for (const char of jsonStr) {
-          if (escapeNext) {
-            escapeNext = false;
-            continue;
-          }
-          if (char === "\\") {
-            escapeNext = true;
-            continue;
-          }
-          if (char === '"') {
-            inString = !inString;
-            continue;
-          }
-          if (!inString) {
-            if (char === "{") openBraces++;
-            else if (char === "}") openBraces--;
-            else if (char === "[") openBrackets++;
-            else if (char === "]") openBrackets--;
-          }
-        }
-
-        // Close any unclosed strings (if we're in a string, add closing quote)
-        if (inString) {
-          jsonStr += '"';
-        }
-
-        // Remove any trailing incomplete values
-        jsonStr = jsonStr.replace(/,\s*$/, "");
-        jsonStr = jsonStr.replace(/:\s*$/, ": null");
-        jsonStr = jsonStr.replace(/:\s*"[^"]*$/, ': ""');
-
-        // Close unclosed brackets
-        for (let i = 0; i < openBrackets; i++) jsonStr += "]";
-        for (let i = 0; i < openBraces; i++) jsonStr += "}";
-
-        console.log(
-          `🔧 Repaired JSON: closed ${openBrackets} brackets, ${openBraces} braces`
-        );
-      } else {
-        jsonStr = cleanedResponse.substring(0, jsonEndIndex);
-      }
-
-      // Sanitize the JSON
-      const sanitized = this.sanitizeJSON(jsonStr);
-
-      // Log for debugging if sanitization changed anything
-      if (jsonStr !== sanitized) {
-        console.log(
-          "🔧 JSON sanitized - original length:",
-          jsonStr.length,
-          "→ sanitized:",
-          sanitized.length
-        );
-      }
-
-      return JSON.parse(sanitized);
-    } catch (error) {
-      console.error("❌ JSON extraction/parsing failed:", error);
-      console.error(
-        "Raw response (first 1000 chars):",
-        response.substring(0, 1000)
-      );
+    const text = response.replace(/<think>[\s\S]*?<\/think>/g, "");
+    const start = text.indexOf(isArray ? "[" : "{");
+    if (start === -1) {
       throw new Error(
-        `Failed to parse AI response: ${error instanceof Error ? error.message : "Unknown error"
-        }`
+        `Failed to parse AI response: No JSON ${isArray ? "array" : "object"} found in response`
       );
     }
+
+    const closers: string[] = [];
+    let inString = false;
+    let end = -1;
+    // Last comma outside a string: where a cut-off item can be dropped
+    let lastComma = -1;
+    let closersAtComma = "";
+
+    for (let i = start; i < text.length; i++) {
+      const char = text[i];
+      if (inString) {
+        if (char === "\\") i++;
+        else if (char === '"') inString = false;
+      } else if (char === '"') {
+        inString = true;
+      } else if (char === "{") {
+        closers.push("}");
+      } else if (char === "[") {
+        closers.push("]");
+      } else if (char === ",") {
+        lastComma = i;
+        closersAtComma = [...closers].reverse().join("");
+      } else if (char === "}" || char === "]") {
+        closers.pop();
+        if (closers.length === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+
+    const candidates: string[] = [];
+    if (end !== -1) {
+      candidates.push(text.slice(start, end));
+    } else {
+      // Truncated: close what is still open, innermost first
+      let open = text.slice(start);
+      if (inString) open += '"';
+      open = open.replace(/,\s*$/, "").replace(/:\s*$/, ": null");
+      candidates.push(open + [...closers].reverse().join(""));
+      if (lastComma !== -1) {
+        candidates.push(text.slice(start, lastComma) + closersAtComma);
+      }
+    }
+
+    let failure = "";
+    for (const candidate of candidates) {
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        try {
+          return JSON.parse(this.sanitizeJSON(candidate));
+        } catch (error) {
+          failure = (error as Error).message;
+        }
+      }
+    }
+    throw new Error(`Failed to parse AI response: ${failure}`);
   }
 
   /**
@@ -286,94 +291,41 @@ export class LMRService {
     pageCount: number = 1
   ): DocumentMetrics {
     // Basic text analysis
-    const wordCount = content.split(/\s+/).filter((w) => w.length > 0).length;
-    const charCount = content.length;
-    const paragraphCount = content
-      .split(/\n\n+/)
-      .filter((p) => p.trim().length > 0).length;
+    const wordCount = content.match(/\S+/g)?.length ?? 0;
 
     // Estimate topics based on content structure
-    const headingMatches = content.match(/^#+\s+.+$|^[A-Z][^.!?]*:$/gm) || [];
+    const headings = content.match(/^#+\s+.+$|^[A-Z][^.!?\n]*:$/gm)?.length;
+    const paragraphCount = () =>
+      content.split(/\n\n+/).filter((p) => p.trim().length > 0).length;
     const estimatedTopics = Math.max(
       3,
-      Math.min(12, headingMatches.length || Math.ceil(paragraphCount / 3))
+      Math.min(12, headings || Math.ceil(paragraphCount() / 3))
     );
 
     // Determine content density
-    let contentDensity: "light" | "medium" | "dense";
     const wordsPerPage = pageCount > 0 ? wordCount / pageCount : wordCount;
+    const contentDensity: DocumentMetrics["contentDensity"] =
+      wordsPerPage < 300 || wordCount < 500
+        ? "light"
+        : wordsPerPage < 600 || wordCount < 2000
+          ? "medium"
+          : "dense";
 
-    if (wordsPerPage < 300 || wordCount < 500) {
-      contentDensity = "light";
-    } else if (wordsPerPage < 600 || wordCount < 2000) {
-      contentDensity = "medium";
-    } else {
-      contentDensity = "dense";
-    }
+    let recommendedRecallTopicCount = { light: 10, medium: 12, dense: 15 }[contentDensity];
+    let recommendedQuestionCount = { light: 10, medium: 12, dense: 15 }[contentDensity];
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    // DYNAMIC QUANTITY CALCULATION
-    // Important Concepts: 5 (min) to 15 (max) - more concepts, fewer bullets per concept
-    // Recall Notes Topics: 6 (min) to 15 (max) based on document content
-    // Questions: 10 (min) to 15 (max) based on content density
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    let recommendedConceptCount: number;
-    let recommendedQuestionCount: number;
-    let recommendedQuizCount: number;
-    let recommendedRecallTopicCount: number;
-
-    switch (contentDensity) {
-      case "light":
-        // Smaller documents
-        recommendedConceptCount = 8; // Fixed at 8
-        recommendedRecallTopicCount = 10; // Min 10
-        recommendedQuestionCount = 10;
-        recommendedQuizCount = 10;
-        break;
-      case "medium":
-        // Medium documents
-        recommendedConceptCount = 8; // Fixed at 8
-        recommendedRecallTopicCount = 12;
-        recommendedQuestionCount = 12;
-        recommendedQuizCount = 12;
-        break;
-      case "dense":
-        // Large documents
-        recommendedConceptCount = 8; // Fixed at 8
-        recommendedRecallTopicCount = 15; // Max 15
-        recommendedQuestionCount = 15;
-        recommendedQuizCount = 15;
-        break;
-    }
-
-    // Fine-tune based on estimated topics (only for recall topics and questions)
+    // Fine-tune based on estimated topics
     if (estimatedTopics >= 8) {
-      recommendedRecallTopicCount = Math.min(
-        15,
-        recommendedRecallTopicCount + 3
-      );
+      recommendedRecallTopicCount = Math.min(15, recommendedRecallTopicCount + 3);
       recommendedQuestionCount = Math.min(15, recommendedQuestionCount + 2);
     }
 
-    console.log(
-      `📊 Document Metrics: ${wordCount} words, ${paragraphCount} paragraphs, ~${estimatedTopics} topics, density: ${contentDensity}`
-    );
-    console.log(
-      `📊 Dynamic Quantities: ${recommendedConceptCount} concepts, ${recommendedRecallTopicCount} recall topics, ${recommendedQuestionCount} questions`
-    );
-
     return {
       wordCount,
-      charCount,
-      pageCount,
-      paragraphCount,
       estimatedTopics,
       contentDensity,
-      recommendedConceptCount,
       recommendedRecallTopicCount,
       recommendedQuestionCount,
-      recommendedQuizCount,
     };
   }
 
@@ -394,7 +346,8 @@ export class LMRService {
     documentContent: string,
     taskType: LMRTaskType,
     language: string,
-    additionalParams?: { count?: number }
+    additionalParams?: { count?: number },
+    signal?: AbortSignal
   ): Promise<CompressedContext> {
     const taskInstructions: Record<LMRTaskType, string> = {
       summary: `Extract information needed for a comprehensive summary:
@@ -424,6 +377,7 @@ export class LMRService {
 - Identify patterns that could become mnemonics`,
     };
 
+    const excerpt = fitTokens(documentContent, RAG_CONSTANTS.MAX_DOC_TOK);
     const prompt = `You are an expert content analyzer. Your task is to extract and compress the most relevant information from a document for educational content generation.
 
 NOTATION RULES (Enforce Simple Text):
@@ -432,7 +386,7 @@ NOTATION RULES (Enforce Simple Text):
 - Physics: Use simple text representation
 
 DOCUMENT CONTENT:
-${documentContent.substring(0, 15001)}${documentContent.length > 15001
+${excerpt}${excerpt.length < documentContent.length
         ? "\n\n[... document truncated for processing ...]"
         : ""
       }
@@ -456,29 +410,20 @@ CRITICAL RULES:
 4. Use "null" not "None", "true" not "True"
 5. Keep each array item concise (1-2 sentences max)`;
 
-    try {
-      const result = await ollamaChatService.generateWithMaxOutput(
-        prompt,
-        2000
-      );
-      const response = result.answer;
+    // A failed model call propagates: carrying on would produce, and cache,
+    // content that has nothing to do with the document.
+    signal?.throwIfAborted();
+    const { answer } = await ollamaChatService.generateWithMaxOutput(prompt, 2000, { signal });
 
-      const parsed = this.extractAndParseJSON(
-        response,
-        false
-      ) as CompressedContext;
-      console.log(
-        `✅ Layer 1 complete: Extracted ${parsed.mainTopics?.length || 0
-        } topics, ${parsed.keyFacts?.length || 0} facts`
-      );
-      return parsed;
+    try {
+      return this.extractAndParseJSON(answer, false) as CompressedContext;
     } catch (error) {
-      console.error("❌ Layer 1 (Context Compression) failed:", error);
-      // Return a minimal fallback context
+      console.warn("LMR context compression returned no JSON:", (error as Error).message);
+      // Unreadable reply: give layer 2 the start of the document itself
       return {
-        mainTopics: ["General Content"],
-        keyFacts: ["Document content available for analysis"],
-        importantConcepts: ["Main concepts from the document"],
+        mainTopics: [],
+        keyFacts: [documentContent.substring(0, 6000)],
+        importantConcepts: [],
       };
     }
   }
@@ -497,22 +442,24 @@ CRITICAL RULES:
       jsonTemplate: string;
       isArray: boolean;
     },
-    additionalParams?: { count?: number }
+    read: (parsed: any) => T,
+    additionalParams?: { count?: number },
+    signal?: AbortSignal
   ): Promise<T> {
     const contextSummary = `
 EXTRACTED CONTENT:
-Main Topics: ${(compressedContext.mainTopics || []).join(", ")}
+Main Topics: ${asTexts(compressedContext.mainTopics).join(", ")}
 
 Key Facts:
-${(compressedContext.keyFacts || []).map((f, i) => `${i + 1}. ${f}`).join("\n")}
+${asTexts(compressedContext.keyFacts).map((f, i) => `${i + 1}. ${f}`).join("\n")}
 
 Important Concepts:
-${(compressedContext.importantConcepts || [])
+${asTexts(compressedContext.importantConcepts)
         .map((c, i) => `${i + 1}. ${c}`)
         .join("\n")}
 
-${compressedContext.relevantExamples?.length
-        ? `Examples:\n${compressedContext.relevantExamples
+${asTexts(compressedContext.relevantExamples).length
+        ? `Examples:\n${asTexts(compressedContext.relevantExamples)
           .map((e, i) => `${i + 1}. ${e}`)
           .join("\n")}`
         : ""
@@ -553,80 +500,37 @@ CRITICAL RULES:
 
 OUTPUT THE JSON NOW:`;
 
-    const maxRetries = 3;
-    let lastError: Error | null = null;
+    // Only an unreadable reply is worth retrying. Model errors propagate at once.
+    const maxAttempts = 3;
+    let lastError = "";
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      signal?.throwIfAborted();
+      const { answer } = await ollamaChatService.generateWithMaxOutput(prompt, 3000, { signal });
+
       try {
-        const result = await ollamaChatService.generateWithMaxOutput(
-          prompt,
-          3000
-        );
-        const response = result.answer;
-
-        const parsed = this.extractAndParseJSON(response, schema.isArray);
-        console.log(
-          `✅ Layer 2 complete (attempt ${attempt}): Generated ${schema.isArray ? (parsed as any[]).length + " items" : "object"
-          }`
-        );
-        return parsed as T;
+        return read(this.extractAndParseJSON(answer, schema.isArray));
       } catch (error) {
-        console.warn(
-          `⚠️ Layer 2 attempt ${attempt}/${maxRetries} failed:`,
-          error
-        );
-        lastError = error instanceof Error ? error : new Error("Unknown error");
-
-        // Wait briefly before retry
-        if (attempt < maxRetries) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
+        lastError = (error as Error).message;
+        console.warn(`LMR ${taskType} attempt ${attempt}/${maxAttempts}: ${lastError}`);
       }
     }
 
     throw new Error(
-      `Layer 2 (JSON Generation) failed after ${maxRetries} attempts: ${lastError?.message}`
+      `Layer 2 (JSON Generation) failed after ${maxAttempts} attempts: ${lastError}`
     );
   }
 
   /**
    * Helper: Get full document content from fileId
    */
-  private async getFullDocumentContent(fileId: string): Promise<{
-    fileName: string;
-    fullContent: string;
-    pages: number;
-  }> {
-    // Try to get pages
+  private async getFullDocumentContent(fileId: string): Promise<LMRDocument> {
     const pages = await documentService.getAllPages(fileId);
-
-    if (pages && pages.length > 0) {
-      const fullContent = pages
-        .sort((a, b) => a.pageNumber - b.pageNumber)
-        .map((p) => p.content)
-        .join("\n\n");
-
-      // Get filename from vector DB or default
-      const fileName = "Document";
-
-      return {
-        fileName,
-        fullContent,
-        pages: pages.length,
-      };
-    }
-
-    // Fallback to legacy document
-    const legacyContent = await documentService.getDocument(fileId);
-    if (legacyContent) {
-      return {
-        fileName: "Document",
-        fullContent: legacyContent,
-        pages: 1,
-      };
-    }
-
-    throw new Error("Document not found");
+    if (pages.length === 0) throw new Error("Document not found");
+    return {
+      fullContent: pages.map((p) => p.content).join("\n\n"),
+      pages: pages.length,
+    };
   }
 
   /**
@@ -637,16 +541,15 @@ OUTPUT THE JSON NOW:`;
   async generateSummary(
     fileId: string,
     language: LanguageCode,
-    tone: string = "professional"
+    tone: string = "professional",
+    signal?: AbortSignal,
+    loaded?: LMRDocument
   ): Promise<LMRSummary> {
     try {
-      console.log(
-        "📝 Starting Summary Generation (Two-Layer AI with Dynamic Quantities)..."
-      );
 
       // Retrieve full document content
-      const document = await this.getFullDocumentContent(fileId);
-      const languageName = SUPPORTED_LANGUAGES[language];
+      const document = loaded ?? (await this.getFullDocumentContent(fileId));
+      const languageName = resolveLanguageName(language);
 
       // ═══════════════════════════════════════════════════════════════
       // CALCULATE DOCUMENT METRICS FOR DYNAMIC CONTENT QUANTITIES
@@ -655,25 +558,23 @@ OUTPUT THE JSON NOW:`;
         document.fullContent,
         document.pages
       );
-      const conceptCount = metrics.recommendedConceptCount; // 6-10 based on document
+      const conceptCount = IMPORTANT_CONCEPT_COUNT;
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 1: Compress document context for summary generation
       // ═══════════════════════════════════════════════════════════════
-      console.log("🔄 Layer 1: Compressing document context...");
       const compressedContext = await this.compressContextForTask(
         document.fullContent,
         "summary",
-        languageName
+        languageName,
+        undefined,
+        signal
       );
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 2: Generate structured summary JSON from compressed context
       // Enhanced prompt for BEST-OF-BEST last-minute revision content
       // ═══════════════════════════════════════════════════════════════
-      console.log(
-        `🔄 Layer 2: Generating structured summary with ${conceptCount} important concepts...`
-      );
 
       // 3 bullet points per concept (not 5) - more concepts, fewer bullets
 
@@ -732,38 +633,40 @@ YOU MUST generate exactly 8 importantConcepts and ${keyTopicCount} keyTopics. Do
         isArray: false,
       };
 
-      const result = await this.generateJSONFromContext<{
-        introduction: string;
-        summaryPoints: string[];
-        conclusion: string;
-        keyTopics: { name: string; description: string }[];
-        importantConcepts: { name: string; points: string[] }[];
-      }>(compressedContext, "summary", languageName, summarySchema);
-
-      console.log("✅ Structured summary generation complete!");
-
-      // Build backward-compatible summary string from structured data
-      const legacySummary = `${result.introduction} \n\n${result.summaryPoints
-        .map((p) => `• ${p}`)
-        .join("\n")} \n\n${result.conclusion} `;
-
-      return {
-        introduction: result.introduction || "",
-        summaryPoints: result.summaryPoints || [],
-        conclusion: result.conclusion || "",
-        summary: legacySummary,
-        keyTopics: (result.keyTopics || []).map((t: any) => ({
-          name: typeof t === "string" ? t : t.name || "Topic",
-          description: typeof t === "string" ? "" : t.description || "",
-        })),
-        importantConcepts: (result.importantConcepts || []).map((c: any) => ({
-          name: typeof c === "string" ? c : c.name || "Concept",
-          points: typeof c === "string" ? [c] : c.points || [],
-        })),
-        language: languageName,
+      const read = (result: any) => {
+        const introduction = asText(result?.introduction);
+        const summaryPoints = asTexts(result?.summaryPoints);
+        const conclusion = asText(result?.conclusion);
+        const keyTopics = asList(result?.keyTopics)
+          .map((t) =>
+            typeof t === "string"
+              ? { name: t, description: "" }
+              : { name: asText(t?.name), description: asText(t?.description) }
+          )
+          .filter((t) => t.name);
+        const importantConcepts = asList(result?.importantConcepts)
+          .map((c) =>
+            typeof c === "string"
+              ? { name: c, points: [c] }
+              : { name: asText(c?.name), points: asTexts(c?.points) }
+          )
+          .filter((c) => c.name);
+        nonEmpty([introduction, ...summaryPoints, ...keyTopics, ...importantConcepts].filter(Boolean));
+        return {
+          introduction,
+          summaryPoints,
+          conclusion,
+          summary: legacySummaryText(introduction, summaryPoints, conclusion),
+          keyTopics,
+          importantConcepts,
+          language: languageName,
+        };
       };
+
+      return await this.generateJSONFromContext(
+        compressedContext, "summary", languageName, summarySchema, read, undefined, signal
+      );
     } catch (error) {
-      console.error("❌ Summary generation failed:", error);
       throw new Error(
         `Failed to generate summary: ${error instanceof Error ? error.message : "Unknown error"
         } `
@@ -779,15 +682,14 @@ YOU MUST generate exactly 8 importantConcepts and ${keyTopicCount} keyTopics. Do
   async generateQuestions(
     fileId: string,
     language: LanguageCode,
-    count: number = 10
+    count: number = 10,
+    signal?: AbortSignal,
+    loaded?: LMRDocument
   ): Promise<LMRQuestion[]> {
     try {
-      console.log(
-        "❓ Starting Q&A Generation (Two-Layer AI with Dynamic Quantities)..."
-      );
 
-      const document = await this.getFullDocumentContent(fileId);
-      const languageName = SUPPORTED_LANGUAGES[language];
+      const document = loaded ?? (await this.getFullDocumentContent(fileId));
+      const languageName = resolveLanguageName(language);
 
       // ═══════════════════════════════════════════════════════════════
       // CALCULATE DOCUMENT METRICS FOR DYNAMIC QUESTION COUNT
@@ -799,28 +701,22 @@ YOU MUST generate exactly 8 importantConcepts and ${keyTopicCount} keyTopics. Do
       const dynamicCount = metrics.recommendedQuestionCount; // 10-15 based on document
       const actualCount = Math.max(count, dynamicCount); // Use higher of provided or recommended
 
-      console.log(
-        `📊 Dynamic question count: ${actualCount} (provided: ${count}, recommended: ${dynamicCount})`
-      );
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 1: Compress document context for question generation
       // ═══════════════════════════════════════════════════════════════
-      console.log("🔄 Layer 1: Compressing document context...");
       const compressedContext = await this.compressContextForTask(
         document.fullContent,
         "questions",
         languageName,
-        { count: actualCount }
+        { count: actualCount },
+        signal
       );
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 2: Generate questions JSON from compressed context
       // Enhanced prompt for BEST-OF-BEST exam preparation questions
       // ═══════════════════════════════════════════════════════════════
-      console.log(
-        `🔄 Layer 2: Generating ${actualCount} high - quality questions...`
-      );
 
       // Calculate difficulty distribution
       const easyCount = Math.round(actualCount * 0.3);
@@ -887,28 +783,23 @@ ANSWER QUALITY STANDARDS:
         isArray: true,
       };
 
-      const questions = await this.generateJSONFromContext<any[]>(
-        compressedContext,
-        "questions",
-        languageName,
-        questionsSchema,
-        { count: actualCount }
-      );
+      const read = (items: any): LMRQuestion[] =>
+        nonEmpty(
+          asList(items)
+            .map((q) => ({
+              question: asText(q?.question),
+              answer: asText(q?.answer),
+              subject: asText(q?.subject) || "General",
+              difficulty: asDifficulty(q?.difficulty),
+              pageReference: Number(q?.pageReference) || undefined,
+            }))
+            .filter((q) => q.question && q.answer)
+        ).map((q, index) => ({ id: index + 1, ...q }));
 
-      console.log(
-        `✅ Q & A generation complete! Generated ${questions.length} questions`
+      return await this.generateJSONFromContext(
+        compressedContext, "questions", languageName, questionsSchema, read, { count: actualCount }, signal
       );
-
-      return questions.map((q: any, index: number) => ({
-        id: index + 1,
-        question: q.question,
-        answer: q.answer,
-        subject: q.subject || "General",
-        difficulty: q.difficulty || "Medium",
-        pageReference: q.pageReference,
-      }));
     } catch (error) {
-      console.error("❌ Q&A generation failed:", error);
       throw new Error(
         `Failed to generate questions: ${error instanceof Error ? error.message : "Unknown error"
         } `
@@ -923,29 +814,29 @@ ANSWER QUALITY STANDARDS:
   async generateQuiz(
     fileId: string,
     language: LanguageCode,
-    count: number = 10
+    count: number = 10,
+    signal?: AbortSignal,
+    loaded?: LMRDocument
   ): Promise<LMRQuiz[]> {
     try {
-      console.log("📋 Starting Quiz Generation (Two-Layer AI)...");
 
-      const document = await this.getFullDocumentContent(fileId);
-      const languageName = SUPPORTED_LANGUAGES[language];
+      const document = loaded ?? (await this.getFullDocumentContent(fileId));
+      const languageName = resolveLanguageName(language);
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 1: Compress document context for quiz generation
       // ═══════════════════════════════════════════════════════════════
-      console.log("🔄 Layer 1: Compressing document context...");
       const compressedContext = await this.compressContextForTask(
         document.fullContent,
         "quiz",
         languageName,
-        { count }
+        { count },
+        signal
       );
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 2: Generate quiz JSON from compressed context
       // ═══════════════════════════════════════════════════════════════
-      console.log("🔄 Layer 2: Generating quiz JSON...");
       const quizSchema = {
         description: `Generate ${count} multiple-choice questions (MCQs). Each question must have exactly 4 options with one correct answer. Mix difficulty levels and include explanations.
 
@@ -978,27 +869,32 @@ IMPORTANT: Generate EXACTLY ${count} MCQ questions. NO trailing commas!`,
         isArray: true,
       };
 
-      const quizzes = await this.generateJSONFromContext<any[]>(
-        compressedContext,
-        "quiz",
-        languageName,
-        quizSchema,
-        { count }
+      const read = (items: any): LMRQuiz[] =>
+        nonEmpty(
+          asList(items).flatMap((q) => {
+            const question = asText(q?.question);
+            // Not filtered: dropping one would move the right answer.
+            const options = asList(q?.options).map(asText);
+            const correctAnswer = answerIndex(q?.correctAnswer, options);
+            // Without a known answer the page would mark a guess as correct.
+            if (!question || options.length < 2 || !options.every(Boolean) || correctAnswer === undefined) {
+              return [];
+            }
+            return [{
+              question,
+              options,
+              correctAnswer,
+              explanation: asText(q.explanation),
+              difficulty: asDifficulty(q.difficulty),
+              subject: asText(q.subject) || "General",
+            }];
+          })
+        ).map((q, index) => ({ id: index + 1, ...q }));
+
+      return await this.generateJSONFromContext(
+        compressedContext, "quiz", languageName, quizSchema, read, { count }, signal
       );
-
-      console.log("✅ Quiz generation complete!");
-
-      return quizzes.map((q: any, index: number) => ({
-        id: index + 1,
-        question: q.question,
-        options: q.options || [],
-        correctAnswer: q.correctAnswer || 0,
-        explanation: q.explanation,
-        difficulty: q.difficulty || "Medium",
-        subject: q.subject || "General",
-      }));
     } catch (error) {
-      console.error("❌ Quiz generation failed:", error);
       throw new Error(
         `Failed to generate quiz: ${error instanceof Error ? error.message : "Unknown error"
         } `
@@ -1013,15 +909,14 @@ IMPORTANT: Generate EXACTLY ${count} MCQ questions. NO trailing commas!`,
    */
   async generateRecallNotes(
     fileId: string,
-    language: LanguageCode
+    language: LanguageCode,
+    signal?: AbortSignal,
+    loaded?: LMRDocument
   ): Promise<LMRRecallNote[]> {
     try {
-      console.log(
-        "🧠 Starting Recall Notes Generation (Two-Layer AI with Dynamic Topics)..."
-      );
 
-      const document = await this.getFullDocumentContent(fileId);
-      const languageName = SUPPORTED_LANGUAGES[language];
+      const document = loaded ?? (await this.getFullDocumentContent(fileId));
+      const languageName = resolveLanguageName(language);
 
       // ═══════════════════════════════════════════════════════════════
       // CALCULATE DOCUMENT METRICS FOR DYNAMIC TOPIC COUNT
@@ -1032,22 +927,21 @@ IMPORTANT: Generate EXACTLY ${count} MCQ questions. NO trailing commas!`,
       );
       const topicCount = metrics.recommendedRecallTopicCount; // 6-15 based on document
 
-      console.log(`📊 Dynamic recall topic count: ${topicCount} `);
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 1: Compress document context for recall notes generation
       // ═══════════════════════════════════════════════════════════════
-      console.log("🔄 Layer 1: Compressing document context...");
       const compressedContext = await this.compressContextForTask(
         document.fullContent,
         "recallNotes",
-        languageName
+        languageName,
+        undefined,
+        signal
       );
 
       // ═══════════════════════════════════════════════════════════════
       // LAYER 2: Generate comprehensive recall notes JSON from compressed context
       // ═══════════════════════════════════════════════════════════════
-      console.log(`🔄 Layer 2: Generating ${topicCount} recall note topics...`);
       const recallNotesSchema = {
         description: `You are an NCERT / CBSE educational expert.Generate LAST - MINUTE REVISION notes.
 
@@ -1064,7 +958,6 @@ Each topic MUST have:
 
 NO EMOJIS | Generate ${topicCount} topics`,
         jsonTemplate: `[
-<<<<<<< HEAD
   {
     "topic": "Main Topic Name 1",
     "keyPoints": [
@@ -1090,49 +983,22 @@ Each keyPoint and quickFact must be a plain STRING, not an object.`,
         isArray: true,
       };
 
-      const notes = await this.generateJSONFromContext<any[]>(
-        compressedContext,
-        "recallNotes",
-        languageName,
-        recallNotesSchema
+      const read = (items: any): LMRRecallNote[] =>
+        nonEmpty(
+          asList(items)
+            .map((n) => ({
+              topic: asText(n?.topic) || "Topic",
+              keyPoints: asTexts(n?.keyPoints),
+              quickFacts: asTexts(n?.quickFacts),
+              mnemonics: asTexts(n?.mnemonics),
+            }))
+            .filter((n) => n.keyPoints.length > 0 || n.quickFacts.length > 0)
+        );
+
+      return await this.generateJSONFromContext(
+        compressedContext, "recallNotes", languageName, recallNotesSchema, read, undefined, signal
       );
-
-      console.log("✅ Comprehensive recall notes generation complete!");
-
-      // Helper function to normalize array items to strings (fixes [object Object] bug)
-      const normalizeToStringArray = (items: any[]): string[] => {
-        if (!Array.isArray(items)) return [];
-        return items
-          .map((item) => {
-            if (typeof item === "string") return item;
-            if (typeof item === "object" && item !== null) {
-              // Extract meaningful string from object - try common property names
-              return (
-                item.text ||
-                item.content ||
-                item.point ||
-                item.fact ||
-                item.value ||
-                item.description ||
-                JSON.stringify(item)
-              );
-            }
-            return String(item);
-          })
-          .filter(
-            (item) =>
-              item && item !== "{}" && item !== "null" && item !== "undefined"
-          );
-      };
-
-      return notes.map((n: any) => ({
-        topic: typeof n.topic === "string" ? n.topic : n.topic?.name || "Topic",
-        keyPoints: normalizeToStringArray(n.keyPoints || []),
-        quickFacts: normalizeToStringArray(n.quickFacts || []),
-        mnemonics: normalizeToStringArray(n.mnemonics || []),
-      }));
     } catch (error) {
-      console.error("❌ Recall notes generation failed:", error);
       throw new Error(
         `Failed to generate recall notes: ${error instanceof Error ? error.message : "Unknown error"
         } `
@@ -1141,29 +1007,63 @@ Each keyPoint and quickFact must be a plain STRING, not an object.`,
   }
 
   /**
-   * Get all generated content for a document
+   * Get all content for a document, generating only what is not passed in.
+   * Two pipelines run at a time: a local model serves very few requests at
+   * once, and queued ones use up their timeout while they wait.
    */
-  async getAllContent(fileId: string, language: LanguageCode) {
-    try {
-      const [summary, questions, quiz, recallNotes] = await Promise.all([
-        this.generateSummary(fileId, language),
-        this.generateQuestions(fileId, language, 10),
-        this.generateQuiz(fileId, language, 10),
-        this.generateRecallNotes(fileId, language),
-      ]);
+  async getAllContent(
+    fileId: string,
+    language: LanguageCode,
+    cached: Partial<LMRContent> = {},
+    signal?: AbortSignal,
+    onGenerated?: <K extends keyof LMRContent>(part: K, value: LMRContent[K]) => void
+  ): Promise<LMRContent> {
+    const content: Partial<LMRContent> = { ...cached };
+    const failed = new AbortController();
+    const combined = signal ? AbortSignal.any([signal, failed.signal]) : failed.signal;
+    let loading: Promise<LMRDocument> | undefined;
+    const load = () => (loading ??= this.getFullDocumentContent(fileId));
 
-      return {
-        summary,
-        questions,
-        quiz,
-        recallNotes,
-      };
+    const fill = async <K extends keyof LMRContent>(
+      part: K,
+      generate: (document: LMRDocument) => Promise<LMRContent[K]>
+    ) => {
+      if (content[part]) return;
+      combined.throwIfAborted();
+      const value = await generate(await load());
+      content[part] = value;
+      onGenerated?.(part, value);
+    };
+
+    // The first failure stops the other lane before its next model call
+    const lane = async (...steps: Array<() => Promise<void>>) => {
+      try {
+        for (const step of steps) await step();
+      } catch (error) {
+        if (!failed.signal.aborted) failed.abort(error);
+        throw failed.signal.reason;
+      }
+    };
+
+    try {
+      await Promise.all([
+        lane(
+          () => fill("summary", (d) => this.generateSummary(fileId, language, "professional", combined, d)),
+          () => fill("quiz", (d) => this.generateQuiz(fileId, language, 10, combined, d))
+        ),
+        lane(
+          () => fill("questions", (d) => this.generateQuestions(fileId, language, 10, combined, d)),
+          () => fill("recallNotes", (d) => this.generateRecallNotes(fileId, language, combined, d))
+        ),
+      ]);
     } catch (error) {
       throw new Error(
         `Failed to generate content: ${error instanceof Error ? error.message : "Unknown error"
         } `
       );
     }
+
+    return content as LMRContent;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1172,179 +1072,121 @@ Each keyPoint and quickFact must be a plain STRING, not an object.`,
   // ═══════════════════════════════════════════════════════════════════════════
 
   /**
-   * Helper: Translate a single text string using NLLB
+   * One translator per request. The NLLB process handles one string at a time,
+   * so strings are sent one by one (an abandoned request then stops) and a
+   * repeated string is translated once.
    */
-  private async translateText(
-    text: string,
-    targetLang: SupportedLanguageCode
-  ): Promise<string> {
-    if (!text || text.trim().length === 0) return text;
-    if (targetLang === "en") return text; // No translation needed for English
+  private createTranslator(
+    targetLang: SupportedLanguageCode,
+    signal?: AbortSignal
+  ): Translate {
+    const nllbTargetCode = languageService.toNLLBCode(targetLang);
+    const done = new Map<string, Promise<string>>();
+    let queue: Promise<unknown> = Promise.resolve();
+    let failure: Error | undefined;
 
-    try {
-      const nllbTargetCode = languageService.toNLLBCode(targetLang);
-      // Disable caching for LMR to ensure unique translations
-      const translated = await nllbService.translate(text, {
-        srcLang: "eng_Latn",
-        tgtLang: nllbTargetCode,
-        useCache: false, // Disable caching to prevent collisions
-      });
-
-      // Debug log - show first 50 chars of input/output
-      console.log(
-        `📝 Translated: "${text.substring(
-          0,
-          40
-        )}..." -> "${translated.substring(0, 40)}..."`
-      );
-
-      return translated;
-    } catch (error) {
-      console.warn(
-        `⚠️ Translation failed for text "${text.substring(0, 30)}...":`,
-        error
-      );
-      return text; // Fallback to original if translation fails
-    }
+    return (text) => {
+      if (!text || text.trim().length === 0) return Promise.resolve(text);
+      let result = done.get(text);
+      if (!result) {
+        result = queue.then(async () => {
+          signal?.throwIfAborted();
+          // English shown as the translation would mislead, so the first failure ends it.
+          if (failure) throw failure;
+          try {
+            return await translationService.translate(text, {
+              signal,
+              srcLang: "eng_Latn",
+              tgtLang: nllbTargetCode,
+            });
+          } catch (error) {
+            failure = error as Error;
+            throw error;
+          }
+        });
+        queue = result.catch(() => {});
+        done.set(text, result);
+      }
+      return result;
+    };
   }
 
-  /**
-   * Translate LMR Summary to target language
-   */
-  async translateSummary(
+  private async translateSummary(
     summary: LMRSummary,
-    targetLang: SupportedLanguageCode
+    targetLang: SupportedLanguageCode,
+    translate: Translate
   ): Promise<LMRSummary> {
-    if (targetLang === "en") return summary;
-
-    console.log(
-      `🌐 Translating summary to ${languageService.getLanguageName(
-        targetLang
-      )}...`
-    );
-
-    const [
-      translatedIntro,
-      translatedConclusion,
-      translatedSummary,
-      translatedPoints,
-      translatedTopics,
-      translatedConcepts,
-    ] = await Promise.all([
-      this.translateText(summary.introduction, targetLang),
-      this.translateText(summary.conclusion, targetLang),
-      summary.summary
-        ? this.translateText(summary.summary, targetLang)
-        : Promise.resolve(undefined),
-      Promise.all(
-        summary.summaryPoints.map((p) => this.translateText(p, targetLang))
-      ),
-      Promise.all(
-        summary.keyTopics.map(async (t) => ({
-          name: await this.translateText(t.name, targetLang),
-          description: await this.translateText(t.description, targetLang),
-        }))
-      ),
-      Promise.all(
-        summary.importantConcepts.map(async (c) => ({
-          name: await this.translateText(c.name, targetLang),
-          points: await Promise.all(
-            c.points.map((p) => this.translateText(p, targetLang))
-          ),
-        }))
-      ),
-    ]);
+    const [introduction, conclusion, summaryPoints, keyTopics, importantConcepts] =
+      await Promise.all([
+        translate(summary.introduction),
+        translate(summary.conclusion),
+        Promise.all((summary.summaryPoints || []).map(translate)),
+        Promise.all(
+          (summary.keyTopics || []).map(async (t) => ({
+            name: await translate(t.name),
+            description: await translate(t.description),
+          }))
+        ),
+        Promise.all(
+          (summary.importantConcepts || []).map(async (c) => ({
+            name: await translate(c.name),
+            points: await Promise.all((c.points || []).map(translate)),
+          }))
+        ),
+      ]);
 
     return {
       ...summary,
-      introduction: translatedIntro,
-      conclusion: translatedConclusion,
-      summary: translatedSummary,
-      summaryPoints: translatedPoints,
-      keyTopics: translatedTopics,
-      importantConcepts: translatedConcepts,
+      introduction,
+      conclusion,
+      // Built from the parts above, so the same text is not translated twice
+      summary: summary.summary
+        ? legacySummaryText(introduction, summaryPoints, conclusion)
+        : undefined,
+      summaryPoints,
+      keyTopics,
+      importantConcepts,
       language: languageService.getLanguageName(targetLang),
     };
   }
 
-  /**
-   * Translate LMR Questions to target language
-   */
-  async translateQuestions(
+  private translateQuestions(
     questions: LMRQuestion[],
-    targetLang: SupportedLanguageCode
+    translate: Translate
   ): Promise<LMRQuestion[]> {
-    if (targetLang === "en") return questions;
-
-    console.log(
-      `🌐 Translating ${questions.length
-      } questions to ${languageService.getLanguageName(targetLang)}...`
-    );
-
     return Promise.all(
       questions.map(async (q) => ({
         ...q,
-        question: await this.translateText(q.question, targetLang),
-        answer: await this.translateText(q.answer, targetLang),
-        subject: await this.translateText(q.subject, targetLang),
+        question: await translate(q.question),
+        answer: await translate(q.answer),
+        subject: await translate(q.subject),
       }))
     );
   }
 
-  /**
-   * Translate LMR Quiz to target language
-   */
-  async translateQuiz(
-    quiz: LMRQuiz[],
-    targetLang: SupportedLanguageCode
-  ): Promise<LMRQuiz[]> {
-    if (targetLang === "en") return quiz;
-
-    console.log(
-      `🌐 Translating ${quiz.length
-      } quiz questions to ${languageService.getLanguageName(targetLang)}...`
-    );
-
+  private translateQuiz(quiz: LMRQuiz[], translate: Translate): Promise<LMRQuiz[]> {
     return Promise.all(
       quiz.map(async (q) => ({
         ...q,
-        question: await this.translateText(q.question, targetLang),
-        options: await Promise.all(
-          q.options.map((o) => this.translateText(o, targetLang))
-        ),
-        explanation: await this.translateText(q.explanation, targetLang),
-        subject: await this.translateText(q.subject, targetLang),
+        question: await translate(q.question),
+        options: await Promise.all((q.options || []).map(translate)),
+        explanation: await translate(q.explanation),
+        subject: await translate(q.subject),
       }))
     );
   }
 
-  /**
-   * Translate LMR Recall Notes to target language
-   */
-  async translateRecallNotes(
+  private translateRecallNotes(
     notes: LMRRecallNote[],
-    targetLang: SupportedLanguageCode
+    translate: Translate
   ): Promise<LMRRecallNote[]> {
-    if (targetLang === "en") return notes;
-
-    console.log(
-      `🌐 Translating ${notes.length
-      } recall note topics to ${languageService.getLanguageName(targetLang)}...`
-    );
-
     return Promise.all(
       notes.map(async (n) => ({
-        topic: await this.translateText(n.topic, targetLang),
-        keyPoints: await Promise.all(
-          n.keyPoints.map((p) => this.translateText(p, targetLang))
-        ),
-        quickFacts: await Promise.all(
-          n.quickFacts.map((f) => this.translateText(f, targetLang))
-        ),
+        topic: await translate(n.topic),
+        keyPoints: await Promise.all((n.keyPoints || []).map(translate)),
+        quickFacts: await Promise.all((n.quickFacts || []).map(translate)),
         mnemonics: n.mnemonics
-          ? await Promise.all(
-            n.mnemonics.map((m) => this.translateText(m, targetLang))
-          )
+          ? await Promise.all(n.mnemonics.map(translate))
           : undefined,
       }))
     );
@@ -1354,19 +1196,10 @@ Each keyPoint and quickFact must be a plain STRING, not an object.`,
    * Main translation method - translates all LMR content to target language
    */
   async translateContent(
-    content: {
-      summary?: LMRSummary;
-      questions?: LMRQuestion[];
-      quiz?: LMRQuiz[];
-      recallNotes?: LMRRecallNote[];
-    },
-    targetLang: SupportedLanguageCode
-  ): Promise<{
-    summary?: LMRSummary;
-    questions?: LMRQuestion[];
-    quiz?: LMRQuiz[];
-    recallNotes?: LMRRecallNote[];
-  }> {
+    content: Partial<LMRContent>,
+    targetLang: SupportedLanguageCode,
+    signal?: AbortSignal
+  ): Promise<Partial<LMRContent>> {
     if (!env.NLLB_ENABLED) {
       throw new Error(
         "NLLB translation is not enabled. Set NLLB_ENABLED=true in environment."
@@ -1377,32 +1210,19 @@ Each keyPoint and quickFact must be a plain STRING, not an object.`,
       return content; // No translation needed
     }
 
-    console.log(
-      `🌐 Translating all LMR content to ${languageService.getLanguageName(
-        targetLang
-      )}...`
-    );
-
+    const translate = this.createTranslator(targetLang, signal);
     const [summary, questions, quiz, recallNotes] = await Promise.all([
       content.summary
-        ? this.translateSummary(content.summary, targetLang)
-        : Promise.resolve(undefined),
+        ? this.translateSummary(content.summary, targetLang, translate)
+        : undefined,
       content.questions
-        ? this.translateQuestions(content.questions, targetLang)
-        : Promise.resolve(undefined),
-      content.quiz
-        ? this.translateQuiz(content.quiz, targetLang)
-        : Promise.resolve(undefined),
+        ? this.translateQuestions(content.questions, translate)
+        : undefined,
+      content.quiz ? this.translateQuiz(content.quiz, translate) : undefined,
       content.recallNotes
-        ? this.translateRecallNotes(content.recallNotes, targetLang)
-        : Promise.resolve(undefined),
+        ? this.translateRecallNotes(content.recallNotes, translate)
+        : undefined,
     ]);
-
-    console.log(
-      `✅ Translation complete to ${languageService.getLanguageName(
-        targetLang
-      )}`
-    );
 
     return { summary, questions, quiz, recallNotes };
   }

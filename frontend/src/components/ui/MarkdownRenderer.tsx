@@ -91,8 +91,6 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     ...style,
   };
 
-  const katexStyleFix = ``;
-
   const components: Components = {
     h1: ({ children, ...props }) => (
       <h1
@@ -359,7 +357,6 @@ const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
 
   return (
     <div className={`markdown-content ${className}`} style={combinedStyle}>
-      <style>{katexStyleFix}</style>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={rehypePlugins}

@@ -8,7 +8,6 @@ export interface ChunkMetadata {
   timestamp: string;
   userId?: string; // Added for user-specific chunks
   language?: string; // NEW: Detected language of the chunk
-  languageConfidence?: number; // NEW: Confidence score (0-1)
   fullDocumentContent?: string; // Store complete original content for AI context
 }
 
@@ -58,29 +57,6 @@ export interface QueryRequest {
   // language is removed - now auto-detected from query text only
 }
 
-// Streaming response types
-export interface StreamChunk {
-  type: 'layer' | 'text' | 'source' | 'done' | 'error';
-  content?: string;
-  layer?: string;
-  source?: SourceCitation;
-  error?: string;
-}
-
-export interface QueryResponse {
-  success: boolean;
-  answer: string;
-  sources: SourceCitation[]; // Changed from ChunkMetadata to SourceCitation
-  reasoning?: string;
-  chatHistory?: ChatMessage[]; // Optional: return updated chat history
-  metadata?: {
-    layer?: string;
-    reasoning?: string;
-    responseTimeMs?: number;
-    messageCount?: number;
-  };
-}
-
 export interface UploadResponse {
   success: boolean;
   fileId: string;
@@ -88,10 +64,3 @@ export interface UploadResponse {
   chunksCreated: number;
   message: string;
 }
-
-export interface ApiError {
-  success: false;
-  error: string;
-  details?: string;
-}
-
