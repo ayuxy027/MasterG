@@ -1,5 +1,6 @@
 import React from "react";
 import { useBannerDismissed } from "../hooks/useBannerDismissed";
+import { HOSTED } from "../config/api";
 
 interface BannerProps {
     isVisible?: boolean;
@@ -17,8 +18,8 @@ const Banner: React.FC<BannerProps> = ({ isVisible = true }) => {
             }`}
         >
             <p className="flex-shrink-0">
-                <span className="hidden sm:inline">MasterG is 100% offline and needs local setup to be booted. </span>
-                <span className="sm:hidden">100% offline - needs local setup</span>
+                <span className="hidden sm:inline">{HOSTED ? "This demo runs on AWS. MasterG can also run 100% offline on your own computer. " : "MasterG is 100% offline and needs local setup to be booted. "}</span>
+                <span className="sm:hidden">{HOSTED ? "Live on AWS, can also run offline" : "100% offline - needs local setup"}</span>
             </p>
             <a
                 href="https://github.com/ayuxy027/MasterG"

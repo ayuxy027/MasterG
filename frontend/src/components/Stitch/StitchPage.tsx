@@ -7,6 +7,7 @@ import { StitchStore } from "./stitchStore";
 import { ToastContainer } from "../ui/Toast";
 import { useToast } from "../../hooks/useToast";
 import { stitchAPI, type ModelMode } from "../../services/stitchApi";
+import { HOSTED } from "../../config/api";
 import { generateSessionId, getOrCreateUserId } from "../../utils/identity";
 
 const MODE_KEY = "masterg_stitch_mode";
@@ -19,7 +20,7 @@ export default function StitchPage() {
   const [store] = useState(
     () =>
       new StitchStore(stitchAPI, getOrCreateUserId(), () => generateSessionId("stitch"), show, {
-        mode: (localStorage.getItem(MODE_KEY) as ModelMode | null) === "cloud" ? "cloud" : "local",
+        mode: HOSTED || (localStorage.getItem(MODE_KEY) as ModelMode | null) === "cloud" ? "cloud" : "local",
         think: localStorage.getItem(THINK_KEY) === "1",
       })
   );
